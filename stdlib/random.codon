@@ -17,12 +17,18 @@ MATRIX_A = u32(0x9908b0df)    # constant vector a
 UPPER_MASK = u32(0x80000000)  # most significant w-r bits
 LOWER_MASK = u32(0x7fffffff)  # least significant r bits
 
+# NebulaStream: the memory of a generator, in 32-bit words: the index, the N words of the state, 1 if gauss() kept a number
+# for its next call (else 0), and that number (a float, at a multiple of 8 bytes).
+GAUSS_FLAG = N + 1
+GAUSS_VALUE = N + 2
+GENERATOR_WORDS = N + 4
+
 @tuple
 class RandomGenerator:
     data: Ptr[u32]
 
     def __new__():
-        return RandomGenerator(Ptr[u32](N + 1))
+        return RandomGenerator(Ptr[u32](GENERATOR_WORDS))
 
     @property
     def index(self):
@@ -32,15 +38,28 @@ class RandomGenerator:
     def state(self):
         return self.data + 1
 
+    @property
+    def gauss_next(self) -> Optional[float]:
+        if self.data[GAUSS_FLAG] == u32(0):
+            return None
+        return Ptr[float]((self.data + GAUSS_VALUE).as_byte())[0]
+
+    def set_gauss_next(self, z: Optional[float]):
+        if z is None:
+            self.data[GAUSS_FLAG] = u32(0)
+        else:
+            Ptr[float]((self.data + GAUSS_VALUE).as_byte())[0] = z
+            self.data[GAUSS_FLAG] = u32(1)
+
     def getstate(self):
         from internal.gc import sizeof
-        p = Ptr[u32](N + 1)
-        str.memcpy(p.as_byte(), self.data.as_byte(), (N + 1) * sizeof(u32))
+        p = Ptr[u32](GENERATOR_WORDS)
+        str.memcpy(p.as_byte(), self.data.as_byte(), GENERATOR_WORDS * sizeof(u32))
         return p
 
     def setstate(self, state):
         from internal.gc import sizeof
-        str.memcpy(self.data.as_byte(), state.as_byte(), (N + 1) * sizeof(u32))
+        str.memcpy(self.data.as_byte(), state.as_byte(), GENERATOR_WORDS * sizeof(u32))
 
     def genrand_int32(self) -> u32:
         mag01 = (u32(0), MATRIX_A)
@@ -139,7 +158,6 @@ class RandomGenerator:
 
 class Random:
     gen: RandomGenerator
-    gauss_next: Optional[float]
 
     def __init__(self, seed: Optional[int] = None):
         self.gen = RandomGenerator()
@@ -154,7 +172,11 @@ class Random:
             self.gen.seed(abs(a))
         else:
             self.gen.seed()
-        self.gauss_next = None
+        self.gen.set_gauss_next(None)
+
+    @property
+    def gauss_next(self) -> Optional[float]:
+        return self.gen.gauss_next
 
     def getstate(self):
         return self.gen.getstate(), self.gauss_next
@@ -162,7 +184,7 @@ class Random:
     def setstate(self, state):
         gen_state, gauss_next = state
         self.gen.setstate(gen_state)
-        self.gauss_next = gauss_next
+        self.gen.set_gauss_next(gauss_next)
 
     def getrandbits(self, k: int) -> int:
         if k == 0:
@@ -345,12 +367,12 @@ class Random:
 
     def gauss(self, mu: float = 0.0, sigma: float = 1.0) -> float:
         z = self.gauss_next
-        self.gauss_next = None
+        self.gen.set_gauss_next(None)
         if z is None:
             x2pi = self.random() * TWOPI
             g2rad = _sqrt(-2.0 * _log(1.0 - self.random()))
             z = _cos(x2pi) * g2rad
-            self.gauss_next = _sin(x2pi) * g2rad
+            self.gen.set_gauss_next(_sin(x2pi) * g2rad)
         return mu + z * sigma
 
     def paretovariate(self, alpha: float) -> float:
@@ -494,12 +516,12 @@ class Random:
 
 # NebulaStream: the state of the module's generator is memory of the runtime (nes_udf_random_state), not of the module.
 # NES restores a UDF module's memory before each call; the generator's state is not part of it, so each call gets new
-# numbers. The default runtime allocates it on the heap.
+# numbers. The number that gauss() keeps for its next call is in the same memory. The default runtime allocates it on the heap.
 @C
 def nes_udf_random_state(size: int) -> Ptr[byte]:
     pass
 
-_rnd = Random(RandomGenerator(Ptr[u32](nes_udf_random_state((N + 1) * 4))))
+_rnd = Random(RandomGenerator(Ptr[u32](nes_udf_random_state(GENERATOR_WORDS * 4))))
 
 def seed(a: int):
     _rnd.seed(a)
