@@ -1681,11 +1681,19 @@ llvm::DISubprogram *LLVMVisitor::getDISubprogramForFunc(const Func *x) {
 llvm::Function *LLVMVisitor::makeLLVMFunction(const Func *x) {
   // process LLVM functions in full immediately
   if (auto *llvmFunc = cast<LLVMFunc>(x)) {
+    // This can run in the middle of another function's body, when that body is the
+    // first to use the LLVM function: keep the builder's debug location and the
+    // coroutine state of that function, which visiting the LLVM function resets.
     auto *oldFunc = func;
+    auto oldCoro = coro;
+    auto oldDebugLoc = B ? B->getCurrentDebugLocation() : llvm::DebugLoc();
     process(llvmFunc);
     setDebugInfoForNode(nullptr);
     auto *newFunc = func;
     func = oldFunc;
+    coro = oldCoro;
+    if (B)
+      B->SetCurrentDebugLocation(oldDebugLoc);
     return newFunc;
   }
 
