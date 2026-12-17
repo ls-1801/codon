@@ -3,78 +3,79 @@
 def _format_error(ret: str):
 	raise ValueError(f"invalid format specifier: {ret}")
 
+# NES: the format spec parsers read bytes (s.ptr, s.len). All characters they look for are ASCII, and len(s) and s[i]
+# count code points in NES (a scan of the whole string per call). Only a fill character can have more than one byte.
+def _nes_utf8_length(s: str, offset: int) -> int:
+    lead = int(s.ptr[offset])
+    n = 1 if lead < 0xC0 else (2 if lead < 0xE0 else (3 if lead < 0xF0 else 4))
+    return n if offset + n <= s.len else s.len - offset
+
+def _nes_is_align(c: byte) -> bool:
+    return c == byte(60) or c == byte(62) or c == byte(61) or c == byte(94)  # < > = ^
+
 def _python_to_fmt_format(s):
     if not s:
         return s
 
+    n = s.len
+    p = s.ptr
     i = 0
     fill, align = None, None
-    if (i + 1 < len(s) and
-        (s[i + 1] == '<' or
-         s[i + 1] == '>' or
-         s[i + 1] == '=' or
-         s[i + 1] == '^')):
-        fill = s[i]
-        align = s[i + 1]
-        i += 2
-    elif (i < len(s) and
-          (s[i] == '<' or
-           s[i] == '>' or
-           s[i] == '=' or
-           s[i] == '^')):
-        align = s[i]
-        i += 1
+    k = _nes_utf8_length(s, 0)
+    if k < n and _nes_is_align(p[k]):
+        fill = str(p, k)
+        align = str(p + k, 1)
+        i = k + 1
+    elif _nes_is_align(p[0]):
+        align = str(p, 1)
+        i = 1
     if align == '=':
         raise NotImplementedError("'=' alignment not yet supported")
 
     sign = None
-    if i < len(s) and (s[i] == '+' or s[i] == '-' or s[i] == ' '):
-        sign = s[i]
+    if i < n and (p[i] == byte(43) or p[i] == byte(45) or p[i] == byte(32)):  # + - space
+        sign = str(p + i, 1)
         i += 1
 
-    coerce_negative_float = False
-    if i < len(s) and s[i] == 'z':
-        coerce_negative_float = True
-        i += 1
-    if coerce_negative_float:
+    if i < n and p[i] == byte(122):  # z
         raise NotImplementedError("'z' not yet supported")
 
     alternate_form = False
-    if i < len(s) and s[i] == '#':
+    if i < n and p[i] == byte(35):  # #
         alternate_form = True
         i += 1
 
     # NES: the zero flag is '0' (it tested '#' again, so `{n:06d}` padded with spaces).
     width_pre_zero = False
-    if i < len(s) and s[i] == '0':
+    if i < n and p[i] == byte(48):  # 0
         width_pre_zero = True
         i += 1
     width = 0
-    while i < len(s) and str._isdigit(s.ptr[i]):
-        width = 10 * width + ord(s[i]) - ord('0')
+    while i < n and str._isdigit(p[i]):
+        width = 10 * width + int(p[i]) - 48
         i += 1
 
     grouping = None
-    if i < len(s) and (s[i] == '_' or s[i] == ','):
-        grouping = s[i]
+    if i < n and (p[i] == byte(95) or p[i] == byte(44)):  # _ ,
+        grouping = str(p + i, 1)
         i += 1
     if grouping == '_':
         raise NotImplementedError("'_' grouping not yet supported")
 
     precision = None
-    if i < len(s) and s[i] == '.':
+    if i < n and p[i] == byte(46):  # .
         i += 1
         precision = 0
-        while i < len(s) and str._isdigit(s.ptr[i]):
-            precision = 10 * precision + ord(s[i]) - ord('0')
+        while i < n and str._isdigit(p[i]):
+            precision = 10 * precision + int(p[i]) - 48
             i += 1
 
     type = None
-    if i < len(s):
-        type = s[i]
+    if i < n:
+        type = str(p + i, 1)
         i += 1
 
-    if i != len(s):
+    if i != n:
         raise ValueError("bad format string")
 
     # Construct fmt::format-compatible string
@@ -96,19 +97,25 @@ def _python_to_fmt_format(s):
 def _nes_spec_extras(spec: str) -> Tuple[str, bool, bool]:
     """NES: the '%' type and '_' grouping, which fmt does not have: '%' becomes 'f' (the caller multiplies by 100 and
     appends '%'), '_' becomes ',' (the caller replaces the commas). Returns (spec, percent, underscore)."""
-    percent = spec.endswith("%")
+    n = spec.len
+    if n == 0:
+        return spec, False, False
+    percent = spec.ptr[n - 1] == byte(37)  # %
     if percent:
-        spec = spec[:len(spec) - 1] + "f"
+        spec = str(spec.ptr, n - 1) + "f"
+    p = spec.ptr
     i = 0
-    if len(spec) >= 2 and spec[1] in "<>^=":
-        i = 2
-    elif len(spec) >= 1 and spec[0] in "<>^=":
+    k = _nes_utf8_length(spec, 0)
+    if k < n and _nes_is_align(p[k]):
+        i = k + 1
+    elif _nes_is_align(p[0]):
         i = 1
-    while i < len(spec) and spec[i] in "+- #0123456789":
+    # + - space # and digits
+    while i < n and (p[i] == byte(43) or p[i] == byte(45) or p[i] == byte(32) or p[i] == byte(35) or str._isdigit(p[i])):
         i += 1
-    underscore = i < len(spec) and spec[i] == "_"
+    underscore = i < n and p[i] == byte(95)  # _
     if underscore:
-        spec = spec[:i] + "," + spec[i + 1:]
+        spec = str(p, i) + "," + str(p + i + 1, n - i - 1)
     return spec, percent, underscore
 
 
@@ -299,81 +306,84 @@ class _PrintfSpec:
     conv: str
 
 def _printf_parse(fmt: str):
+    # NES: reads bytes (fmt.ptr, fmt.len), as the format spec parsers above. All conversion characters are ASCII.
     lits = List[str]()
     specs = List[_PrintfSpec]()
-    n = len(fmt)
+    n = fmt.len
+    p = fmt.ptr
     i = 0
     start = 0
     cur = ""
     while i < n:
-        if fmt[i] != "%":
+        if p[i] != byte(37):  # %
             i += 1
             continue
-        cur += fmt[start:i]
+        cur += str(p + start, i - start)
         j = i + 1
         key = ""
         has_key = False
-        if j < n and fmt[j] == "(":
+        if j < n and p[j] == byte(40):  # (
             depth = 1
             k = j + 1
             while k < n and depth > 0:
-                if fmt[k] == "(":
+                if p[k] == byte(40):
                     depth += 1
-                elif fmt[k] == ")":
+                elif p[k] == byte(41):  # )
                     depth -= 1
                 k += 1
             if depth > 0:
                 raise ValueError("incomplete format key")
-            key = fmt[j + 1:k - 1]
+            key = str(p + j + 1, k - j - 2)
             has_key = True
             j = k
         flags = 0
         while j < n:
-            c = fmt[j]
-            if c == "-":
+            c = p[j]
+            if c == byte(45):  # -
                 flags |= _PRINTF_MINUS
-            elif c == "+":
+            elif c == byte(43):  # +
                 flags |= _PRINTF_PLUS
-            elif c == " ":
+            elif c == byte(32):  # space
                 flags |= _PRINTF_SPACE
-            elif c == "#":
+            elif c == byte(35):  # #
                 flags |= _PRINTF_ALT
-            elif c == "0":
+            elif c == byte(48):  # 0
                 flags |= _PRINTF_ZERO
             else:
                 break
             j += 1
         width = -1
-        if j < n and fmt[j] == "*":
+        if j < n and p[j] == byte(42):  # *
             raise NotImplementedError("'*' as width in %-formatting is not supported")
-        while j < n and fmt[j].isdigit():
-            width = (0 if width < 0 else width * 10) + (ord(fmt[j]) - 48)
+        while j < n and str._isdigit(p[j]):
+            width = (0 if width < 0 else width * 10) + (int(p[j]) - 48)
             j += 1
         prec = -1
-        if j < n and fmt[j] == ".":
+        if j < n and p[j] == byte(46):  # .
             j += 1
             prec = 0
-            if j < n and fmt[j] == "*":
+            if j < n and p[j] == byte(42):
                 raise NotImplementedError("'*' as precision in %-formatting is not supported")
-            while j < n and fmt[j].isdigit():
-                prec = prec * 10 + (ord(fmt[j]) - 48)
+            while j < n and str._isdigit(p[j]):
+                prec = prec * 10 + (int(p[j]) - 48)
                 j += 1
-        while j < n and (fmt[j] == "h" or fmt[j] == "l" or fmt[j] == "L"):
+        while j < n and (p[j] == byte(104) or p[j] == byte(108) or p[j] == byte(76)):  # h l L
             j += 1
         if j >= n:
             raise ValueError("incomplete format")
-        conv = fmt[j]
+        conv = str(p + j, _nes_utf8_length(fmt, j))
         if conv == "%" and not has_key:
             cur += "%"
-        elif conv in "diouxXeEfFgGcrsa":
+        elif conv.len == 1 and conv in "diouxXeEfFgGcrsa":
             lits.append(cur)
             cur = ""
             specs.append(_PrintfSpec(key if has_key else "\0", flags, width, prec, conv))
         else:
-            raise ValueError(f"unsupported format character '{conv}' ({hex(ord(conv))}) at index {j}")
-        i = j + 1
+            # the index counts code points, as in Python
+            raise ValueError(f"unsupported format character '{conv}' ({hex(ord(conv))}) at index {len(str(p, j))}")
+        i = j + conv.len
         start = i
-    cur += fmt[start:]
+    cur += str(p + start, n - start)
     lits.append(cur)
     return lits, specs
 
