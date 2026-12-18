@@ -826,6 +826,17 @@ TypecheckVisitor::canWrapExpr(Type *exprType, Type *expectedType, FuncType *call
     fn = [&](Expr *expr) -> Expr * {
       return N<CallExpr>(N<IdExpr>(FN_OPTIONAL_UNWRAP), expr);
     };
+    // NES: an Optional[T] where a union with a member T is expected (a regex group `m[1]` for a parameter
+    // `string: bytes | bytearray | str`, CPython's urllib.parse): unwrap, then make the union.
+    if (expectedClass->getUnion() && inPythonFile()) {
+      auto [ok, unionType, unionFn] = canWrapExpr(type.get(), expectedType, callee, allowUnwrap, false);
+      if (ok && unionFn) {
+        type = unionType;
+        fn = [this, unionFn](Expr *expr) -> Expr * {
+          return unionFn(N<CallExpr>(N<IdExpr>(FN_OPTIONAL_UNWRAP), expr));
+        };
+      }
+    }
   }
 
   else if (expectedClass && expectedClass->is("pyobj") &&
