@@ -32,13 +32,22 @@ class Union:
         return u
 
     def _new(value, U: type) -> U:
-        for tag, T in static.vars_types(U, with_index=True):
-            if isinstance(value, T):
-                return Union._make(tag, value, U)
-            if isinstance(value, Union[T]):
-                return Union._make(tag, Union._get(value, T), U)
-        # TODO: make this static!
-        raise TypeError("invalid union constructor")
+        # NES: a union value (`return x` of a bytes | bytearray | str in a function declared -> bytes | bytearray)
+        # gives its current member: `isinstance(value, T)` only tests its tag, and storing the whole union in U
+        # wrote past U's data.
+        if isinstance(value, Union):
+            for tag, T in static.vars_types(U, with_index=True):
+                for vtag, VT in static.vars_types(value, with_index=True):
+                    if isinstance(VT, T):
+                        if Union._get_tag(value) == vtag:
+                            return Union._make(tag, Union._get_data(value, VT), U)
+            raise TypeError("invalid union constructor")
+        else:
+            for tag, T in static.vars_types(U, with_index=True):
+                if isinstance(value, T):
+                    return Union._make(tag, value, U)
+            # TODO: make this static!
+            raise TypeError("invalid union constructor")
 
     def _get(union, T: type) -> T:
         for tag, TU in static.vars_types(union, with_index=True):
