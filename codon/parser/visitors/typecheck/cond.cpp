@@ -111,7 +111,10 @@ void TypecheckVisitor::visit(IfExpr *expr) {
 void TypecheckVisitor::visit(IfStmt *stmt) {
   auto oldExpectedType = getStdLibType("bool")->shared_from_this();
   std::swap(ctx->expectedType, oldExpectedType);
+  bool oldPendingNoneTest = false;
+  std::swap(ctx->nesPendingNoneTest, oldPendingNoneTest);
   stmt->cond = transform(stmt->getCond());
+  std::swap(ctx->nesPendingNoneTest, oldPendingNoneTest);
   std::swap(ctx->expectedType, oldExpectedType);
   // NES: as for IfExpr, a condition that is always None is false.
   if (inPythonFile() && nesAlwaysNone(stmt->getCond()))
@@ -126,7 +129,19 @@ void TypecheckVisitor::visit(IfStmt *stmt) {
           auto t = transform(isTrue ? stmt->getIf() : stmt->getElse());
           return t ? t : transform(N<SuiteStmt>());
         },
-        [&]() -> Stmt * { return nullptr; });
+        [&]() -> Stmt * {
+          // NES: `x is None` waits for T of x: Optional[T], and T can come from an assignment in a branch
+          // (`if x is None: x = {}`). Type check both branches so that the assignment binds T. The statement stays
+          // unfinished: when T stays unbound, it gets its default NoneType, the test becomes static, and the next
+          // round removes the branch that is not taken before it type checks that branch with NoneType.
+          if (inPythonFile() && oldPendingNoneTest) {
+            ctx->blockLevel++;
+            stmt->ifSuite = SuiteStmt::wrap(transform(stmt->getIf()));
+            stmt->elseSuite = SuiteStmt::wrap(transform(stmt->getElse()));
+            ctx->blockLevel--;
+          }
+          return nullptr;
+        });
     return;
   }
 

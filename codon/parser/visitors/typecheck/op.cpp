@@ -909,6 +909,7 @@ Expr *TypecheckVisitor::transformBinaryIs(const BinaryExpr *expr) {
            g = extractClassGeneric(g)->getClass())
         ;
       if (!extractClassGeneric(g)->getClass()) {
+        ctx->nesPendingNoneTest = true;
         auto typ = instantiateUnbound();
         typ->staticKind = LiteralKind::Bool;
         unify(expr->getType(), typ);

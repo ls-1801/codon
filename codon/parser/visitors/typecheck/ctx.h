@@ -206,6 +206,8 @@ struct TypeContext : public Context<TypecheckItem> {
   bool simpleTypes = false;
   /// NES: depth of transformType calls; an if expression in a type (`Num[A if A > 3 else B]`) stays static.
   int nesTypeDepth = 0;
+  /// NES: set when an `x is None` test waits for the type of an Optional[T] whose T is not known yet (see IfStmt).
+  bool nesPendingNoneTest = false;
 
   std::unordered_map<std::string, size_t> globalShadows;
 
