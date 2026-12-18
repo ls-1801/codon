@@ -379,6 +379,9 @@ public:
   types::ClassType *nesSuperBase(types::ClassType *, const std::string &);
   void nesMergeOverlay(Stmt *, Stmt *, const std::string &);
   Stmt *nesHoistFunctionImports(Stmt *, const std::string &);
+  bool nesIsDeferredLazyGlobal(types::Type *);
+  bool nesDeferLazyGlobal(types::Type *);
+  bool nesDefaultLazyGlobals();
   Expr *transformFunctoolsPartial(CallExpr *);
   Expr *transformSuperF(CallExpr *);
   Expr *transformSuper();

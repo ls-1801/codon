@@ -475,6 +475,8 @@ Stmt *TypecheckVisitor::transformAssignment(AssignStmt *stmt, bool mustExist) {
       na.transform(fn->origAst->getSuite());
       nesOptionalCandidate = na.found;
     }
+  bool nesNoneDeclaration = !typeExpr && cast<NoneExpr>(stmt->getRhs()) && !ctx->inFunction() &&
+                            endswith(stmt->getSrcInfo().file, ".py");
   stmt->rhs = transform(stmt->getRhs(), true);
   if (nesStaticCandidate && stmt->getRhs()->getType()->getStaticKind() == LiteralKind::Bool)
     typeExpr = transformType(N<IndexExpr>(N<IdExpr>("Literal"), N<IdExpr>("bool")));
@@ -561,6 +563,19 @@ Stmt *TypecheckVisitor::transformAssignment(AssignStmt *stmt, bool mustExist) {
     }
   } else if (assign->getRhs() && !val->isVar() && !val->type->hasUnbounds(false)) {
     assign->setDone();
+  } else if (assign->getRhs() && assign->getRhs()->isDone() &&
+             nesIsDeferredLazyGlobal(assign->getLhs()->getType())) {
+    // NES: see Cache::NesLazyGlobal.
+    assign->setDone();
+  }
+  // NES: `X = None` at the top level of an imported Python module may be a lazy global (see Cache::NesLazyGlobal).
+  if (nesNoneDeclaration && val->isVar() && val->isGlobal() && val->getModule() != "" &&
+      !assign->isDone()) {
+    bool known = false;
+    for (auto &lg : ctx->cache->nesLazyGlobals)
+      known |= lg.name == canonical;
+    if (!known)
+      ctx->cache->nesLazyGlobals.push_back({canonical, assign->getLhs()->getType()->shared_from_this()});
   }
 
   // Register all toplevel variables as global in JIT mode

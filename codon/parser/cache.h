@@ -209,6 +209,18 @@ struct Cache {
   /// NES: function-local import statements ("file:line") whose modules nesHoistFunctionImports also imports at the
   /// start of their module, so the module initializer initializes them (NES accepts these in INLINE UDFs).
   std::unordered_set<std::string> nesHoistedImports;
+  /// NES: module globals of Python modules that the module sets to None (`_cache = None`) and that a function of a
+  /// module declares `global` (a cache that the function fills at its first call). The T of their Optional[T] gets
+  /// no default when the module's top-level code is typed: a function that assigns the global binds T. NoneType is
+  /// the default only at the end of the program (see TypecheckVisitor::nesDeferLazyGlobal).
+  struct NesLazyGlobal {
+    std::string name;
+    types::TypePtr type;
+    bool deferred = false;
+  };
+  std::vector<NesLazyGlobal> nesLazyGlobals;
+  /// NES: depth of top-level inferTypes calls; generating a class (a tuple) types a nested top level.
+  int nesToplevelDepth = 0;
 
   struct Function {
     /// Module information

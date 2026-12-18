@@ -42,11 +42,85 @@ Type *TypecheckVisitor::unify(Type *a, Type *b) const {
   return a;
 }
 
+/// NES: the unbound T of an Optional[T], or nullptr.
+static Type *nesUnboundOptionalGeneric(Type *t) {
+  auto c = t ? t->follow()->getClass() : nullptr;
+  if (!c || !c->is(TYPE_OPTIONAL) || c->generics.empty())
+    return nullptr;
+  auto g = c->generics[0].getType()->follow();
+  auto l = g->getLink();
+  return l && l->kind == LinkType::Unbound ? g : nullptr;
+}
+
+/// NES: whether t (an Optional[T], or the T) is a lazy global whose T waits for an assignment (see Cache::NesLazyGlobal).
+bool TypecheckVisitor::nesIsDeferredLazyGlobal(Type *t) {
+  if (!t)
+    return false;
+  auto g = nesUnboundOptionalGeneric(t);
+  if (!g)
+    g = t->follow()->getLink() && t->follow()->getLink()->kind == LinkType::Unbound ? t->follow() : nullptr;
+  if (!g)
+    return false;
+  for (auto &lg : ctx->cache->nesLazyGlobals)
+    if (lg.deferred && nesUnboundOptionalGeneric(lg.type.get()) == g)
+      return true;
+  return false;
+}
+
+/// NES: called for an unbound t that is about to get its default. Returns true if t is the T of a lazy global, which
+/// keeps T unbound. The first call for a global marks it deferred if a function declares it `global`.
+bool TypecheckVisitor::nesDeferLazyGlobal(Type *t) {
+  auto g = t->follow();
+  for (auto &lg : ctx->cache->nesLazyGlobals) {
+    if (nesUnboundOptionalGeneric(lg.type.get()) != g)
+      continue;
+    if (lg.deferred)
+      return true;
+    auto plain = getUnmangledName(lg.name);
+    for (auto &f : ctx->cache->functions | std::views::values) {
+      auto b = f.ast ? f.ast->getAttribute<BindingsAttribute>(Attr::Bindings) : nullptr;
+      if (!b)
+        continue;
+      for (auto &[c, kind] : b->captures) {
+        if (kind == BindingsAttribute::CaptureType::Global && (c == lg.name || getUnmangledName(c) == plain)) {
+          lg.deferred = true;
+          LOG_TYPECHECK("[nes-lazy-global] {} waits for an assignment", lg.name);
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/// NES: gives the lazy globals whose T is still unbound their default NoneType. Returns true if a T was unbound.
+bool TypecheckVisitor::nesDefaultLazyGlobals() {
+  bool changed = false;
+  for (auto &lg : ctx->cache->nesLazyGlobals) {
+    if (!lg.deferred)
+      continue;
+    if (auto g = nesUnboundOptionalGeneric(lg.type.get())) {
+      unify(g, getStdLibType("NoneType"));
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 /// Infer all types within a Stmt *. Implements the LTS-DI typechecking.
 /// @param isToplevel set if typechecking the program toplevel.
 Stmt *TypecheckVisitor::inferTypes(Stmt *result, bool isToplevel) {
   if (!result)
     return nullptr;
+
+  // NES: lazy globals get their default only at the outermost top level (see Cache::NesLazyGlobal).
+  struct NesDepth {
+    int &d;
+    bool on;
+    NesDepth(int &d, bool on) : d(d), on(on) { d += on; }
+    ~NesDepth() { d -= on; }
+  } nesDepth(ctx->cache->nesToplevelDepth, isToplevel);
+  bool nesOutermost = isToplevel && ctx->cache->nesToplevelDepth == 1;
 
   for (ctx->getBase()->iteration = 1;; ctx->getBase()->iteration++) {
     LOG_TYPECHECK("[iter] {} :: {}", ctx->getBase()->name, ctx->getBase()->iteration);
@@ -146,6 +220,15 @@ Stmt *TypecheckVisitor::inferTypes(Stmt *result, bool isToplevel) {
               if (u->passThrough && ctx->getBase()->func &&
                   ctx->getBase()->func->hasAttribute(Attr::NesOpenCallee))
                 continue;
+              // NES: see Cache::NesLazyGlobal. Another round marks the global's `= None` done.
+              // (u may be a link to the global's T: a later visit of `= None` makes a new Optional[T2] and unifies it.)
+              if (auto f = u->follow()->getLink(); f && f->kind == LinkType::Unbound) {
+                bool wasDeferred = nesIsDeferredLazyGlobal(f);
+                if (nesDeferLazyGlobal(f)) {
+                  anotherRound |= !wasDeferred;
+                  continue;
+                }
+              }
               if (u->defaultType) {
                 if (u->defaultType->getClass()) { // type[...]
                   if (u->unify(extractClassType(u->defaultType.get()), &undo) >= 0) {
@@ -166,9 +249,33 @@ Stmt *TypecheckVisitor::inferTypes(Stmt *result, bool isToplevel) {
       }
       if (anotherRound)
         continue;
+      // NES: no assignment bound the T of a lazy global, and nothing else helps: T gets its default NoneType now (the
+      // behavior without lazy globals). Not in a nested top level (a generated class) or in a function that may wait
+      // without an error (an open callee, a lambda): the function that binds T may come later.
+      auto nesBase = ctx->getBase()->func;
+      bool nesMayDefault =
+          nesOutermost || (!isToplevel && !(nesBase && (nesBase->hasAttribute(Attr::NesOpenCallee) ||
+                                                        startswith(nesBase->getName(), "%_lambda"))));
+      if (nesMayDefault && nesDefaultLazyGlobals())
+        continue;
       // Nothing helps. Return nullptr.
       return nullptr;
     }
+  }
+
+  // NES: at the end of the program (or JIT cell), lazy globals that no assignment typed are None; realize the
+  // Optional and Optional.__new__ of each, as the visit of their `= None` would have done.
+  if (nesOutermost && !ctx->cache->nesLazyGlobals.empty()) {
+    nesDefaultLazyGlobals();
+    for (auto &lg : ctx->cache->nesLazyGlobals) {
+      if (!lg.deferred)
+        continue;
+      if (auto r = realize(lg.type.get())) {
+        auto f = ctx->forceFind(getMangledMethod("std.internal.core", TYPE_OPTIONAL, "__new__"))->getType();
+        realize(instantiateType(f, r->getClass()));
+      }
+    }
+    ctx->cache->nesLazyGlobals.clear();
   }
 
   return result;

@@ -22,6 +22,10 @@ void TypecheckVisitor::visit(NoneExpr *expr) {
             ->getType();
     auto t = realize(instantiateType(f, extractClassType(expr)));
     expr->setDone();
+  } else if (nesIsDeferredLazyGlobal(expr->getType())) {
+    // NES: the T of a lazy global waits for an assignment in a function (see Cache::NesLazyGlobal); the end of the
+    // program realizes Optional[T].__new__.
+    expr->setDone();
   }
 }
 
