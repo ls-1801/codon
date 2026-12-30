@@ -685,75 +685,112 @@ bool nesIsNoneTest(Expr *e, const std::string &name, bool negated) {
 
 /// NES: a parameter whose default is None and that the function rebinds (`if p is None: p = []`, `p = p or {}`,
 /// `p = set(p) if p else set()`) has the type NoneType when the call omits it, so the rebinding would change its type.
-/// In a Python file, the first top-level rebinding of such a parameter becomes a new variable, and the rest of the
-/// function uses it:
+/// In a Python file, the first rebinding of such a parameter becomes a new variable, and the rest of the block uses it:
 ///   `if p is None: p = E`                   -> `p' = __nes_none_default__(p, lambda: E)`
 ///   `p = E if p is None else p` (or `p if p is not None else E`) -> the same
 ///   `p = p or E`                            -> `p' = __nes_or_default__(p, lambda: E)`
 ///   `p = E` (any other right-hand side)     -> `p' = E`
+/// The rebinding can also be in a branch of an if statement (`if isinstance(s, str): if p is None: p = E`, as in
+/// urllib.parse.quote), but only when no statement after that if statement mentions p: the new variable is not visible
+/// there. Each branch then gets its own new variable.
 /// Not when a nested function, lambda or class before the rebinding mentions p (it would see the new value in Python),
-/// nor when an earlier statement binds p (in a branch or loop).
+/// nor when an earlier statement binds p (in a loop, or in a branch that is not looked into).
+namespace {
+SuiteStmt *nesInnerSuite(SuiteStmt *suite) {
+  while (suite && suite->size() == 1 && cast<SuiteStmt>((*suite)[0]))
+    suite = cast<SuiteStmt>((*suite)[0]);
+  return suite;
+}
+
+bool nesMentions(Stmt *s, const std::string &name) {
+  NesClosureMentions mentions;
+  mentions.name = name;
+  mentions.depth = 1; // every mention counts, not only those in a closure
+  mentions.transform(s);
+  return mentions.found;
+}
+
+/// Looks for the first rebinding of p in a block. Returns false only when the block neither binds p nor rebinds it,
+/// so that the caller goes on with its next statement.
+/// A block in a branch (nested) is only looked into when no later statement of an enclosing block mentions p.
+bool nesRebindIn(Cache *cache, FunctionStmt *f, SuiteStmt *suite, const std::string &p, bool nested,
+                 int &branches) {
+  for (size_t i = 0; suite && i < suite->size(); i++) {
+    auto *s = (*suite)[i];
+    Expr *value = nullptr;
+    auto lambda = [&](Expr *e) { return cache->N<LambdaExpr>(std::vector<Param>{}, e); };
+    if (auto a = cast<AssignStmt>(s); a && a->isAssignment() && !a->getTypeExpr() && isId(a->getLhs(), p) &&
+                                      a->getRhs()) {
+      value = a->getRhs();
+      auto ie = cast<IfExpr>(value);
+      auto bo = cast<BinaryExpr>(value);
+      if (ie && nesIsNoneTest(ie->getCond(), p, false) && isId(ie->getElse(), p))
+        value = cache->N<CallExpr>(cache->N<IdExpr>("__nes_none_default__"), cache->N<IdExpr>(p), lambda(ie->getIf()));
+      else if (ie && nesIsNoneTest(ie->getCond(), p, true) && isId(ie->getIf(), p))
+        value = cache->N<CallExpr>(cache->N<IdExpr>("__nes_none_default__"), cache->N<IdExpr>(p), lambda(ie->getElse()));
+      else if (bo && bo->getOp() == "||" && isId(bo->getLhs(), p))
+        value = cache->N<CallExpr>(cache->N<IdExpr>("__nes_or_default__"), cache->N<IdExpr>(p), lambda(bo->getRhs()));
+    } else if (auto ifs = cast<IfStmt>(s); ifs && !ifs->getElse() && nesIsNoneTest(ifs->getCond(), p, false)) {
+      auto body = nesInnerSuite(ifs->getIf());
+      auto a = body && body->size() == 1 ? cast<AssignStmt>((*body)[0]) : nullptr;
+      if (a && a->isAssignment() && !a->getTypeExpr() && isId(a->getLhs(), p) && a->getRhs())
+        value = cache->N<CallExpr>(cache->N<IdExpr>("__nes_none_default__"), cache->N<IdExpr>(p), lambda(a->getRhs()));
+    }
+    if (!value) {
+      NesBinds binds;
+      binds.name = p;
+      binds.transform(s);
+      if (!binds.found)
+        continue;
+      auto ifs = cast<IfStmt>(s);
+      if (!ifs)
+        return true;
+      bool later = false;
+      for (size_t j = i + 1; j < suite->size() && !later; j++)
+        later = nesMentions((*suite)[j], p);
+      if (!later) {
+        nesRebindIn(cache, f, nesInnerSuite(ifs->getIf()), p, true, branches);
+        nesRebindIn(cache, f, nesInnerSuite(ifs->getElse()), p, true, branches);
+      }
+      return true;
+    }
+    NesClosureMentions closures;
+    closures.name = p;
+    if (nested)
+      closures.transform(f->getSuite());
+    else
+      for (size_t j = 0; j < i; j++)
+        closures.transform((*suite)[j]);
+    if (closures.found)
+      return true;
+    auto renamed = nested ? fmt::format("__nes_{}_b{}_{}", p, ++branches, i) : fmt::format("__nes_{}_{}", p, i);
+    auto assign = cache->N<AssignStmt>(cache->N<IdExpr>(renamed), value);
+    assign->setSrcInfo(s->getSrcInfo());
+    (*suite)[i] = assign;
+    NesRename rename;
+    rename.cache = cache;
+    rename.from = p;
+    rename.to = renamed;
+    for (size_t j = i + 1; j < suite->size(); j++)
+      (*suite)[j] = rename.transform((*suite)[j]);
+    return true;
+  }
+  return false;
+}
+} // namespace
+
 void nesRebindNoneDefaults(Cache *cache, FunctionStmt *f) {
   auto suite = cast<SuiteStmt>(f->getSuite());
   if (!suite)
     return;
   // The body of a function can be a suite in a suite (a docstring and the statements).
-  while (suite->size() == 1 && cast<SuiteStmt>((*suite)[0]))
-    suite = cast<SuiteStmt>((*suite)[0]);
+  suite = nesInnerSuite(suite);
   for (auto &param : *f) {
     if (!param.isValue() || param.getType() || !cast<NoneExpr>(param.getDefault()) ||
         startswith(param.getName(), "*"))
       continue;
-    auto p = param.getName();
-    for (size_t i = 0; i < suite->size(); i++) {
-      auto *s = (*suite)[i];
-      Expr *value = nullptr;
-      auto lambda = [&](Expr *e) { return cache->N<LambdaExpr>(std::vector<Param>{}, e); };
-      if (auto a = cast<AssignStmt>(s); a && a->isAssignment() && !a->getTypeExpr() && isId(a->getLhs(), p) &&
-                                        a->getRhs()) {
-        value = a->getRhs();
-        auto ie = cast<IfExpr>(value);
-        auto bo = cast<BinaryExpr>(value);
-        if (ie && nesIsNoneTest(ie->getCond(), p, false) && isId(ie->getElse(), p))
-          value = cache->N<CallExpr>(cache->N<IdExpr>("__nes_none_default__"), cache->N<IdExpr>(p), lambda(ie->getIf()));
-        else if (ie && nesIsNoneTest(ie->getCond(), p, true) && isId(ie->getIf(), p))
-          value = cache->N<CallExpr>(cache->N<IdExpr>("__nes_none_default__"), cache->N<IdExpr>(p), lambda(ie->getElse()));
-        else if (bo && bo->getOp() == "||" && isId(bo->getLhs(), p))
-          value = cache->N<CallExpr>(cache->N<IdExpr>("__nes_or_default__"), cache->N<IdExpr>(p), lambda(bo->getRhs()));
-      } else if (auto ifs = cast<IfStmt>(s); ifs && !ifs->getElse() && nesIsNoneTest(ifs->getCond(), p, false)) {
-        SuiteStmt *body = ifs->getIf();
-        while (body && body->size() == 1 && cast<SuiteStmt>((*body)[0]))
-          body = cast<SuiteStmt>((*body)[0]);
-        auto a = body && body->size() == 1 ? cast<AssignStmt>((*body)[0]) : nullptr;
-        if (a && a->isAssignment() && !a->getTypeExpr() && isId(a->getLhs(), p) && a->getRhs())
-          value = cache->N<CallExpr>(cache->N<IdExpr>("__nes_none_default__"), cache->N<IdExpr>(p), lambda(a->getRhs()));
-      }
-      if (!value) {
-        NesBinds binds;
-        binds.name = p;
-        binds.transform(s);
-        if (binds.found)
-          break;
-        continue;
-      }
-      NesClosureMentions closures;
-      closures.name = p;
-      for (size_t j = 0; j < i; j++)
-        closures.transform((*suite)[j]);
-      if (closures.found)
-        break;
-      auto renamed = fmt::format("__nes_{}_{}", p, i);
-      auto assign = cache->N<AssignStmt>(cache->N<IdExpr>(renamed), value);
-      assign->setSrcInfo(s->getSrcInfo());
-      (*suite)[i] = assign;
-      NesRename rename;
-      rename.cache = cache;
-      rename.from = p;
-      rename.to = renamed;
-      for (size_t j = i + 1; j < suite->size(); j++)
-        (*suite)[j] = rename.transform((*suite)[j]);
-      break;
-    }
+    int branches = 0;
+    nesRebindIn(cache, f, suite, param.getName(), false, branches);
   }
 }
 /// NES: whether a block always leaves (its last statement is break, continue, return or raise).
