@@ -54,6 +54,32 @@ bool nesBasesUseOwnGenerics(ClassStmt *stmt,
   };
   return std::ranges::any_of(stmt->getBaseClasses(), uses);
 }
+/// NES: whether a function calls an `__init__` (`super().__init__(...)`, `Base.__init__(self, ...)`) outside of
+/// nested functions and classes.
+struct NesCallsInit : public ReplacingCallbackASTVisitor {
+  bool found = false;
+  Expr *transform(Expr *e) override {
+    if (!e)
+      return e;
+    if (auto c = cast<CallExpr>(e))
+      if (auto d = cast<DotExpr>(c->getExpr()); d && d->getMember() == "__init__")
+        found = true;
+    if (!cast<LambdaExpr>(e))
+      e->accept(*this);
+    return e;
+  }
+  Stmt *transform(Stmt *s) override {
+    if (s && !cast<FunctionStmt>(s) && !cast<ClassStmt>(s))
+      s->accept(*this);
+    return s;
+  }
+};
+
+bool nesCallsInit(FunctionStmt *f) {
+  NesCallsInit v;
+  v.transform(f->getSuite());
+  return v.found;
+}
 } // namespace
 
 /// Parse a class (type) declaration and add a (generic) type to the context.
@@ -136,6 +162,45 @@ void TypecheckVisitor::visit(ClassStmt *stmt) {
       stmt->items.insert(stmt->items.begin(), baseFields.begin(), baseFields.end());
       stmt->baseClasses.clear();
     }
+  }
+
+  // NES: a base class without RTTI that comes from the stdlib or from an earlier cell (`class _Quoter(dict)` in
+  // urllib.parse) is inherited statically. RTTI inheritance marks the base class as polymorphic, which changes the
+  // object layout of all its realizations, also of the ones that the earlier cell (the persistent stdlib base) has
+  // compiled already: `Dict[str, str]` objects that the base allocates are then read with the polymorphic layout.
+  // Upstream Codon rejects such a base in JIT mode (parseBaseClasses), which would reject all of urllib.parse.
+  // The subclass gets the fields and methods of the base. It is not a subtype of the base.
+  // In CPython, `dict.__new__` and `list.__new__` create the empty container before the subclass's __init__ runs; in
+  // Codon, the base's __init__ does that. An __init__ of the subclass that calls no `__init__` of a base gets a
+  // `super().__init__()` as its first statement.
+  if (inPythonFile() && !ctx->isStdlibLoading && !stmt->hasAttribute(Attr::Tuple) &&
+      !stmt->hasAttribute(Attr::Extend) && !nesBasesUseOwnGenerics(stmt, [this](const std::string &n) { return getUnmangledName(n); })) {
+    std::vector<Expr *> rttiBases;
+    for (auto *base : stmt->baseClasses) {
+      Expr *t = nullptr;
+      try {
+        t = transformType(clone(base), true);
+      } catch (const exc::ParserException &) {
+      }
+      auto ct = t ? extractClassType(t) : nullptr;
+      auto c = ct ? getClass(ct) : nullptr;
+      bool fromEarlierCell = c && c->ast && !c->hasRTTI() && !c->ast->hasAttribute(Attr::Tuple) &&
+                             ct->name != getMangledClass("std.internal.builtin", "object") &&
+                             c->jitCell != ctx->cache->jitCell;
+      if (fromEarlierCell)
+        stmt->staticBaseClasses.push_back(base);
+      else
+        rttiBases.push_back(base);
+    }
+    if (rttiBases.size() != stmt->baseClasses.size())
+      for (auto *sp : getClassMethods(stmt->getSuite()))
+        if (auto f = cast<FunctionStmt>(sp); f && f->getName() == "__init__" && !nesCallsInit(f)) {
+          auto suite = SuiteStmt::wrap(f->getSuite());
+          suite->items.insert(suite->items.begin(),
+                              N<ExprStmt>(N<CallExpr>(N<DotExpr>(N<CallExpr>(N<IdExpr>("super")), "__init__"))));
+          f->setSuite(suite);
+        }
+    stmt->baseClasses = rttiBases;
   }
 
   // Get root name
@@ -373,7 +438,9 @@ void TypecheckVisitor::visit(ClassStmt *stmt) {
       for (auto &b : staticBaseASTs)
         cls.staticParentClasses.emplace_back(b->getClass()->name);
       cls.module = ctx->moduleName.path;
-      cls.jitCell = ctx->cache->jitCell;
+      // NES: the stdlib counts as cell -1. NES loads it while jitCell is 0, the number of the first UDF cell, so the
+      // cell checks (here and in parseBaseClasses) would take stdlib classes for classes of the first UDF cell.
+      cls.jitCell = ctx->isStdlibLoading ? -1 : ctx->cache->jitCell;
 
       // NES: a subclass without fields and without __init__ of its own (`class MyError(ValueError): pass`) uses the
       // __init__ of its base class, as in Python, not a generated __init__ that takes every inherited field.
@@ -603,7 +670,7 @@ std::vector<TypePtr> TypecheckVisitor::parseBaseClasses(
 
     // Mark parent classes as polymorphic as well.
     if (typeAst && !cachedCls->hasRTTI()) {
-      if (ctx->cache->isJit && cachedCls->jitCell != ctx->cache->jitCell)
+      if (ctx->cache->isJit && cachedCls->jitCell != (ctx->isStdlibLoading ? -1 : ctx->cache->jitCell))
         E(Error::CUSTOM, cls,
           "cannot inherit from a non-RTTI class defined in previous cell '{}' "
           "in JIT mode",
