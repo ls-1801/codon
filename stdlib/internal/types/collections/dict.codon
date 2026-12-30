@@ -98,6 +98,10 @@ class Dict:
         x = self._kh_get(key)
         if x != self._kh_end():
             return self._vals[x]
+        # NES: as in CPython, a subclass that defines __missing__ gives the value for a missing key. A dict subclass
+        # inherits statically, so self is the subclass here and the check is resolved at compile time.
+        if hasattr(self, "__missing__"):
+            return self.__missing__(key)
         raise KeyError(str(key))
 
     def __setitem__(self, key: K, val: V):
@@ -239,6 +243,10 @@ class Dict:
     def __dict_do_op_throws__(self, key: K, other: Z, op: F, F: type, Z: type):
         x = self._kh_get(key)
         if x == self._kh_end():
+            # NES: `d[k] += v` reads d[k] first, so a missing key goes to __missing__ as in __getitem__.
+            if hasattr(self, "__missing__"):
+                self[key] = op(self.__missing__(key), other)
+                return
             raise KeyError(str(key))
         else:
             self._vals[x] = op(self._vals[x], other)
