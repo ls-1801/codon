@@ -173,7 +173,7 @@ void TypecheckVisitor::visit(ForStmt *stmt) {
   if (!var->hasAttribute(Attr::ExprDominated) && !var->hasAttribute(Attr::ExprDominatedUsed) &&
       ctx->inFunction() && endswith(var->getSrcInfo().file, ".py")) {
     auto si = var->getSrcInfo();
-    nesUnionKey = fmt::format("{}:{}:{}", si.file, si.line, si.col);
+    nesUnionKey = fmt::format("{}:{}:{}:{}", si.file, si.line, si.col, var->getValue());
     if (in(ctx->cache->nesUnionHints, nesUnionKey)) {
       auto first = N<IdExpr>(var->getValue());
       first->setSrcInfo(si);

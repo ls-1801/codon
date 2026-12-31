@@ -221,7 +221,8 @@ struct Cache {
   std::vector<NesLazyGlobal> nesLazyGlobals;
   /// NES: union hints. A local variable of a Python function that an assignment rebinds to a value of another type
   /// (`x = 0`, then `x = x + 0.5` in a loop) is a Union of the types that its assignments give. The key is the
-  /// position ("file:line:col") of the name in the first binding; the value is the list of realized type names. A
+  /// position of the name in the first binding and the name ("file:line:col:name"; a declaration that scoping adds can
+  /// have the position of another binding); the value is the list of type names. A
   /// failed assignment adds the hint; the caller then type checks the code again (NES: CodonCompiler::compile).
   std::map<std::string, std::vector<std::string>> nesUnionHints;
   /// NES: the union hint key of each local variable (canonical name) of the current type check.

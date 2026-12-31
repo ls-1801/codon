@@ -976,10 +976,38 @@ struct NesRetyping {
     return false;
   }
 
-  /// The index of the first statement of a block that is `x = E`, or -1.
+  /// The names that an assignment target binds: `x`, `x, *y`, `[x, y]`.
+  static void targetNames(Expr *e, std::vector<std::string> &names) {
+    if (auto id = cast<IdExpr>(e)) {
+      if (std::find(names.begin(), names.end(), id->getValue()) == names.end())
+        names.push_back(id->getValue());
+    } else if (auto t = cast<TupleExpr>(e)) {
+      for (auto *i : *t)
+        targetNames(i, names);
+    } else if (auto l = cast<ListExpr>(e)) {
+      for (auto *i : *l)
+        targetNames(i, names);
+    } else if (auto st = cast<StarExpr>(e)) {
+      targetNames(st->getExpr(), names);
+    }
+  }
+
+  static bool targets(Expr *e, const std::string &x) {
+    std::vector<std::string> names;
+    targetNames(e, names);
+    return std::find(names.begin(), names.end(), x) != names.end();
+  }
+
+  /// Whether a statement is an assignment `T = E` without a type, where the target T binds x.
+  static bool rebinds(Stmt *s, const std::string &x) {
+    auto a = cast<AssignStmt>(s);
+    return a && a->isAssignment() && !a->getTypeExpr() && targets(a->getLhs(), x);
+  }
+
+  /// The index of the first statement of a block that is `x = E` (or a target with x, as `a, *x = E`), or -1.
   static int rebinding(SuiteStmt *suite, const std::string &x) {
     for (size_t i = 0; suite && i < suite->size(); i++)
-      if (auto a = cast<AssignStmt>((*suite)[i]); a && a->isAssignment() && !a->getTypeExpr() && isId(a->getLhs(), x))
+      if (rebinds((*suite)[i], x))
         return int(i);
     return -1;
   }
@@ -987,7 +1015,12 @@ struct NesRetyping {
   /// Makes the rebinding `x = E` at index `at` of a block into `to = E`, and renames x after it.
   void retarget(SuiteStmt *suite, int at, const std::string &x, const std::string &to) {
     auto a = cast<AssignStmt>((*suite)[at]);
-    auto assign = cache->N<AssignStmt>(cache->N<IdExpr>(to), a->getRhs());
+    NesRename rename;
+    rename.cache = cache;
+    rename.from = x;
+    rename.to = to;
+    auto lhs = cast<IdExpr>(a->getLhs()) ? cache->N<IdExpr>(to) : rename.transform(clone(a->getLhs()));
+    auto assign = cache->N<AssignStmt>(lhs, a->getRhs());
     assign->setSrcInfo(a->getSrcInfo());
     (*suite)[at] = assign;
     renameFrom(suite, at + 1, x, to);
@@ -1007,19 +1040,94 @@ struct NesRetyping {
   static void assigned(SuiteStmt *suite, std::vector<std::string> &names) {
     for (size_t i = 0; suite && i < suite->size(); i++)
       if (auto a = cast<AssignStmt>((*suite)[i]); a && a->isAssignment() && !a->getTypeExpr())
-        if (auto id = cast<IdExpr>(a->getLhs()))
-          if (std::find(names.begin(), names.end(), id->getValue()) == names.end())
-            names.push_back(id->getValue());
+        targetNames(a->getLhs(), names);
+  }
+
+  /// The names that each iteration of a loop binds before it reads them: the loop target, and the names whose first
+  /// mention in the body is a statement `x = E` of the body where E does not mention x. A new variable for such a
+  /// name does not change the value that the next iteration reads.
+  std::vector<std::string> boundEachIteration(Expr *target, SuiteStmt *body) {
+    std::vector<std::string> names;
+    if (target)
+      targetNames(target, names);
+    for (size_t k = 0; body && k < body->size(); k++) {
+      auto a = cast<AssignStmt>((*body)[k]);
+      if (!a || !a->isAssignment() || a->getTypeExpr())
+        continue;
+      std::vector<std::string> lhs;
+      targetNames(a->getLhs(), lhs);
+      for (auto &n : lhs) {
+        bool mentioned = nesMentions(cache->N<ExprStmt>(a->getRhs()), n);
+        for (size_t j = 0; j < k && !mentioned; j++)
+          mentioned = nesMentions((*body)[j], n);
+        if (!mentioned && std::find(names.begin(), names.end(), n) == names.end())
+          names.push_back(n);
+      }
+    }
+    return names;
+  }
+
+  /// Whether x may get a new variable from statement i of a block on: x is bound before, a later statement of the
+  /// block mentions it, no statement after the block does, and (in a loop) each iteration binds x first.
+  bool canRetype(const std::string &x, SuiteStmt *suite, size_t i, const std::vector<Stmt *> &before,
+                 const std::vector<Stmt *> &after, const std::vector<std::string> &params,
+                 const std::vector<std::string> *loopBound) {
+    if (loopBound && std::find(loopBound->begin(), loopBound->end(), x) == loopBound->end())
+      return false;
+    for (auto *a : after)
+      if (nesMentions(a, x))
+        return false;
+    bool usedAfter = false;
+    for (size_t j = i + 1; j < suite->size() && !usedAfter; j++)
+      usedAfter = nesMentions((*suite)[j], x);
+    bool boundBefore = std::find(params.begin(), params.end(), x) != params.end();
+    for (auto *b : before)
+      boundBefore = boundBefore || binds(b, x);
+    return usedAfter && boundBefore && !closureMentions(x) && !declaredGlobal(x);
   }
 
   /// `before` holds the statements before this block in the enclosing blocks, `after` those after it.
+  /// `loopBound` (in a loop body) holds the names that each iteration binds first (see boundEachIteration); only
+  /// these get new variables there. `nested` is true in a branch or a loop body.
   void walk(SuiteStmt *suite, std::vector<Stmt *> before, const std::vector<Stmt *> &after,
-            const std::vector<std::string> &params) {
+            const std::vector<std::string> &params, const std::vector<std::string> *loopBound = nullptr,
+            bool nested = false) {
     for (size_t i = 0; suite && i < suite->size(); i++) {
       auto *s = (*suite)[i];
+      // A loop body is walked as a block of its own. Statements after the loop, its else block and the condition of
+      // a while loop count as after the body.
+      auto fs = cast<ForStmt>(s);
+      auto ws = cast<WhileStmt>(s);
+      if (fs || ws) {
+        auto body = nesInnerSuite(fs ? fs->getSuite() : ws->getSuite());
+        auto loopAfter = after;
+        for (size_t j = i + 1; j < suite->size(); j++)
+          loopAfter.push_back((*suite)[j]);
+        if (auto e = fs ? fs->getElse() : ws->getElse())
+          loopAfter.push_back(e);
+        if (ws)
+          loopAfter.push_back(cache->N<ExprStmt>(ws->getCond()));
+        auto bound = boundEachIteration(fs ? fs->getVar() : nullptr, body);
+        auto bodyParams = params;
+        if (fs)
+          targetNames(fs->getVar(), bodyParams);
+        walk(body, before, loopAfter, bodyParams, &bound, true);
+        before.push_back(s);
+        continue;
+      }
       auto ifs = cast<IfStmt>(s);
       if (!ifs) {
-        before.push_back(s);
+        // In a branch or a loop body, a rebinding `x = E` gives x a new variable to the end of the block (Codon
+        // types x by its first binding, and in a branch the two values meet after it).
+        if (nested && cast<AssignStmt>(s) && cast<AssignStmt>(s)->isAssignment() &&
+            !cast<AssignStmt>(s)->getTypeExpr()) {
+          std::vector<std::string> xs;
+          targetNames(cast<AssignStmt>(s)->getLhs(), xs);
+          for (auto &x : xs)
+            if (canRetype(x, suite, i, before, after, params, loopBound))
+              retarget(suite, int(i), x, fmt::format("__nes_retyped_{}_{}", x, counter++));
+        }
+        before.push_back((*suite)[i]);
         continue;
       }
       auto ifBlock = nesInnerSuite(ifs->getIf());
@@ -1036,6 +1144,8 @@ struct NesRetyping {
         for (auto *a : after)
           usedAfterBlock = usedAfterBlock || nesMentions(a, x);
         if (usedAfterBlock)
+          continue;
+        if (loopBound && std::find(loopBound->begin(), loopBound->end(), x) == loopBound->end())
           continue;
         bool boundBefore = std::find(params.begin(), params.end(), x) != params.end();
         for (auto *b : before)
@@ -1096,8 +1206,8 @@ struct NesRetyping {
       auto innerAfter = after;
       for (size_t j = i + 1; j < suite->size(); j++)
         innerAfter.push_back((*suite)[j]);
-      walk(nesInnerSuite(ifs->getIf()), before, innerAfter, params);
-      walk(nesInnerSuite(ifs->getElse()), before, innerAfter, params);
+      walk(nesInnerSuite(ifs->getIf()), before, innerAfter, params, loopBound, true);
+      walk(nesInnerSuite(ifs->getElse()), before, innerAfter, params, loopBound, true);
       if (moved)
         return;
       before.push_back(ifs);

@@ -493,9 +493,11 @@ Stmt *TypecheckVisitor::transformAssignment(AssignStmt *stmt, bool mustExist) {
   // NES: the first binding of a local variable of a Python function with a union hint (see Cache::nesUnionHints)
   // makes the variable a Union of the hint's types, as `x: Union[int, float] = 0` does.
   std::string nesUnionKey;
-  if (!stmt->getTypeExpr() && stmt->getRhs() && ctx->inFunction() && endswith(stmt->getSrcInfo().file, ".py")) {
+  // A declaration without a value (scoping declares a name that several branches bind before the branches) is the
+  // first binding too.
+  if (!stmt->getTypeExpr() && ctx->inFunction() && endswith(stmt->getSrcInfo().file, ".py")) {
     auto si = e->getSrcInfo();
-    nesUnionKey = fmt::format("{}:{}:{}", si.file, si.line, si.col);
+    nesUnionKey = fmt::format("{}:{}:{}:{}", si.file, si.line, si.col, e->getValue());
     if (auto hint = in(ctx->cache->nesUnionHints, nesUnionKey))
       typeExpr = nesUnionTypeExpr(*hint, si);
   }
