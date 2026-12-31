@@ -895,6 +895,215 @@ struct NesNarrowing {
     }
   }
 };
+
+/// NES: Python lets a variable change its type (`string = string.encode(...)` makes a str into bytes); Codon gives a
+/// variable one type. In a Python file, an if statement that rebinds a variable x that is bound before it and used after
+/// it gets a new variable x' where the type can change:
+///   - every branch that does not always leave rebinds x by `x = E` (a statement of the branch itself): from that
+///     assignment on, the branch and the statements after the if statement use x'.
+///   - the condition is a type test (isinstance, hasattr, combined with not, and, or) and only some branches rebind x:
+///     the statements after the if statement are copied to the end of each branch that does not always leave (tail
+///     duplication), and a branch that rebinds x uses x' from that assignment on. Codon resolves a type test at compile
+///     time and drops the branch that is not taken, so only one copy is compiled.
+/// Only in the body of the function and in branches of if statements (not in loops, try or with), and in a branch only
+/// when no statement after the enclosing if statements mentions x. Not for a name of a nested function, lambda or class, nor for a
+/// global or nonlocal name. At most four copies per function.
+struct NesRetyping {
+  Cache *cache = nullptr;
+  FunctionStmt *function = nullptr;
+  int counter = 0;
+  int copies = 0;
+  static constexpr int maxCopies = 4;
+
+  bool closureMentions(const std::string &name) {
+    NesClosureMentions closures;
+    closures.name = name;
+    closures.transform(function->getSuite());
+    return closures.found;
+  }
+
+  bool declaredGlobal(const std::string &name) {
+    struct Globals : public ReplacingCallbackASTVisitor {
+      std::string name;
+      bool found = false;
+      Expr *transform(Expr *e) override { return e; }
+      Stmt *transform(Stmt *s) override {
+        if (auto g = cast<GlobalStmt>(s); g && g->getVar() == name)
+          found = true;
+        if (s)
+          s->accept(*this);
+        return s;
+      }
+    } globals;
+    globals.name = name;
+    globals.transform(function->getSuite());
+    return globals.found;
+  }
+
+  static bool binds(Stmt *s, const std::string &name) {
+    NesBinds b;
+    b.name = name;
+    b.transform(s);
+    return b.found;
+  }
+
+  /// Whether statements can be copied: not with a global or nonlocal declaration, nor with a nested function or class
+  /// (two definitions of one name, see nesConditionalDefs).
+  static bool copyable(const std::vector<Stmt *> &stmts) {
+    struct Declarations : public ReplacingCallbackASTVisitor {
+      bool found = false;
+      Expr *transform(Expr *e) override { return e; }
+      Stmt *transform(Stmt *s) override {
+        if (cast<GlobalStmt>(s) || cast<FunctionStmt>(s) || cast<ClassStmt>(s))
+          found = true;
+        else if (s)
+          s->accept(*this);
+        return s;
+      }
+    } declarations;
+    for (auto *s : stmts)
+      declarations.transform(s);
+    return !declarations.found;
+  }
+
+  static bool isTypeTest(Expr *e) {
+    if (auto c = cast<CallExpr>(e))
+      return isId(c->getExpr(), "isinstance") || isId(c->getExpr(), "hasattr");
+    if (auto u = cast<UnaryExpr>(e))
+      return u->getOp() == "!" && isTypeTest(u->getExpr());
+    if (auto b = cast<BinaryExpr>(e))
+      return (b->getOp() == "&&" || b->getOp() == "||") && isTypeTest(b->getLhs()) && isTypeTest(b->getRhs());
+    return false;
+  }
+
+  /// The index of the first statement of a block that is `x = E`, or -1.
+  static int rebinding(SuiteStmt *suite, const std::string &x) {
+    for (size_t i = 0; suite && i < suite->size(); i++)
+      if (auto a = cast<AssignStmt>((*suite)[i]); a && a->isAssignment() && !a->getTypeExpr() && isId(a->getLhs(), x))
+        return int(i);
+    return -1;
+  }
+
+  /// Makes the rebinding `x = E` at index `at` of a block into `to = E`, and renames x after it.
+  void retarget(SuiteStmt *suite, int at, const std::string &x, const std::string &to) {
+    auto a = cast<AssignStmt>((*suite)[at]);
+    auto assign = cache->N<AssignStmt>(cache->N<IdExpr>(to), a->getRhs());
+    assign->setSrcInfo(a->getSrcInfo());
+    (*suite)[at] = assign;
+    renameFrom(suite, at + 1, x, to);
+  }
+
+  /// Renames x to `to` in the statements of a block from index `from` on.
+  void renameFrom(SuiteStmt *suite, size_t from, const std::string &x, const std::string &to) {
+    NesRename rename;
+    rename.cache = cache;
+    rename.from = x;
+    rename.to = to;
+    for (size_t j = from; j < suite->size(); j++)
+      (*suite)[j] = rename.transform((*suite)[j]);
+  }
+
+  /// The names that a block binds by `x = E` as one of its own statements.
+  static void assigned(SuiteStmt *suite, std::vector<std::string> &names) {
+    for (size_t i = 0; suite && i < suite->size(); i++)
+      if (auto a = cast<AssignStmt>((*suite)[i]); a && a->isAssignment() && !a->getTypeExpr())
+        if (auto id = cast<IdExpr>(a->getLhs()))
+          if (std::find(names.begin(), names.end(), id->getValue()) == names.end())
+            names.push_back(id->getValue());
+  }
+
+  /// `before` holds the statements before this block in the enclosing blocks, `after` those after it.
+  void walk(SuiteStmt *suite, std::vector<Stmt *> before, const std::vector<Stmt *> &after,
+            const std::vector<std::string> &params) {
+    for (size_t i = 0; suite && i < suite->size(); i++) {
+      auto *s = (*suite)[i];
+      auto ifs = cast<IfStmt>(s);
+      if (!ifs) {
+        before.push_back(s);
+        continue;
+      }
+      auto ifBlock = nesInnerSuite(ifs->getIf());
+      auto elseBlock = nesInnerSuite(ifs->getElse());
+      std::vector<std::string> names;
+      assigned(ifBlock, names);
+      assigned(elseBlock, names);
+      bool moved = false;
+      for (auto &x : names) {
+        bool usedAfter = false;
+        for (size_t j = i + 1; j < suite->size() && !usedAfter; j++)
+          usedAfter = nesMentions((*suite)[j], x);
+        bool usedAfterBlock = false;
+        for (auto *a : after)
+          usedAfterBlock = usedAfterBlock || nesMentions(a, x);
+        if (usedAfterBlock)
+          continue;
+        bool boundBefore = std::find(params.begin(), params.end(), x) != params.end();
+        for (auto *b : before)
+          boundBefore = boundBefore || binds(b, x);
+        if (!usedAfter || !boundBefore || closureMentions(x) || declaredGlobal(x))
+          continue;
+        bool reachIf = !nesAlwaysLeaves(ifBlock);
+        bool reachElse = !elseBlock || !nesAlwaysLeaves(elseBlock);
+        int atIf = rebinding(ifBlock, x), atElse = rebinding(elseBlock, x);
+        bool everyBranch = (reachIf || reachElse) && (!reachIf || atIf >= 0) && (!reachElse || atElse >= 0);
+        auto to = fmt::format("__nes_retyped_{}_{}", x, counter++);
+        if (everyBranch) {
+          if (reachIf)
+            retarget(ifBlock, atIf, x, to);
+          if (reachElse)
+            retarget(elseBlock, atElse, x, to);
+          renameFrom(suite, i + 1, x, to);
+          continue;
+        }
+        if (!isTypeTest(ifs->getCond()) || copies >= maxCopies || !(atIf >= 0 && reachIf) && !(atElse >= 0 && reachElse))
+          continue;
+        // Tail duplication: the statements after the if statement move to the end of each branch that can reach it.
+        std::vector<Stmt *> rest;
+        for (size_t j = i + 1; j < suite->size(); j++)
+          rest.push_back((*suite)[j]);
+        if (!copyable(rest))
+          continue;
+        for (size_t j = i + 1; j < suite->size(); j++)
+          (*suite)[j] = cache->N<SuiteStmt>();
+        auto copyRest = [&]() {
+          auto copy = cache->N<SuiteStmt>();
+          for (auto *r : rest)
+            copy->addStmt(clone(r));
+          return copy;
+        };
+        auto newIf = reachIf ? cache->N<SuiteStmt>(ifs->getIf(), copyRest()) : ifs->getIf();
+        SuiteStmt *newElse = ifs->getElse();
+        if (reachElse)
+          newElse = newElse ? cache->N<SuiteStmt>(newElse, copyRest()) : copyRest();
+        auto replaced = cache->N<IfStmt>(ifs->getCond(), newIf, newElse);
+        replaced->setSrcInfo(ifs->getSrcInfo());
+        (*suite)[i] = replaced;
+        copies++;
+        // From the rebinding on, a branch uses x'. The rest is now part of the branch, so the rename reaches it.
+        if (atIf >= 0 && reachIf)
+          retarget(ifBlock, atIf, x, to);
+        if (atElse >= 0 && reachElse) {
+          retarget(elseBlock, atElse, x, to);
+          renameFrom(newElse, 1, x, to);
+        }
+        if (atIf >= 0 && reachIf)
+          renameFrom(newIf, 1, x, to);
+        ifs = replaced;
+        moved = true;
+        break;
+      }
+      // In a branch, a name that a statement after this if statement mentions is left as it is (see usedAfterBlock).
+      auto innerAfter = after;
+      for (size_t j = i + 1; j < suite->size(); j++)
+        innerAfter.push_back((*suite)[j]);
+      walk(nesInnerSuite(ifs->getIf()), before, innerAfter, params);
+      walk(nesInnerSuite(ifs->getElse()), before, innerAfter, params);
+      if (moved)
+        return;
+      before.push_back(ifs);
+    }
+  }
+};
 } // namespace
 
 void ScopingVisitor::visit(FunctionStmt *stmt) {
@@ -903,6 +1112,13 @@ void ScopingVisitor::visit(FunctionStmt *stmt) {
   if (endswith(stmt->getSrcInfo().file, ".py")) {
     TypecheckVisitor::nesForwardReferences(ctx->cache, stmt);
     nesRebindNoneDefaults(ctx->cache, stmt);
+    NesRetyping retyping;
+    retyping.cache = ctx->cache;
+    retyping.function = stmt;
+    std::vector<std::string> params;
+    for (auto &param : *stmt)
+      params.push_back(param.getName());
+    retyping.walk(nesInnerSuite(cast<SuiteStmt>(stmt->getSuite())), {}, {}, params);
     NesNarrowing narrowing;
     narrowing.cache = ctx->cache;
     narrowing.function = stmt;
