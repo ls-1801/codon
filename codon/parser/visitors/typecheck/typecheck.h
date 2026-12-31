@@ -377,6 +377,8 @@ public:
   Stmt *nesCopyInheritedReaders(types::ClassType *, const std::vector<std::string> &);
   Stmt *nesCopyAbstractReaders(types::ClassType *);
   types::ClassType *nesSuperBase(types::ClassType *, const std::string &);
+  void nesAddUnionHint(const std::string &, types::Type *, types::Type *);
+  Expr *nesUnionTypeExpr(const std::vector<std::string> &, const SrcInfo &);
   void nesMergeOverlay(Stmt *, Stmt *, const std::string &);
   Stmt *nesHoistFunctionImports(Stmt *, const std::string &);
   bool nesIsDeferredLazyGlobal(types::Type *);

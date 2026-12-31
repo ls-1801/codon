@@ -1,5 +1,6 @@
 // Copyright (C) 2022-2026 Exaloop Inc. <https://exaloop.io>
 
+#include <functional>
 #include <string>
 #include <tuple>
 
@@ -489,10 +490,21 @@ Stmt *TypecheckVisitor::transformAssignment(AssignStmt *stmt, bool mustExist) {
       typeExpr = transformType(
           N<IndexExpr>(N<IdExpr>(TYPE_OPTIONAL), N<IdExpr>(realize(c)->realizedName())));
   }
+  // NES: the first binding of a local variable of a Python function with a union hint (see Cache::nesUnionHints)
+  // makes the variable a Union of the hint's types, as `x: Union[int, float] = 0` does.
+  std::string nesUnionKey;
+  if (!stmt->getTypeExpr() && stmt->getRhs() && ctx->inFunction() && endswith(stmt->getSrcInfo().file, ".py")) {
+    auto si = e->getSrcInfo();
+    nesUnionKey = fmt::format("{}:{}:{}", si.file, si.line, si.col);
+    if (auto hint = in(ctx->cache->nesUnionHints, nesUnionKey))
+      typeExpr = nesUnionTypeExpr(*hint, si);
+  }
   stmt->type = typeExpr;
 
   // Generate new canonical variable name for this assignment and add it to the context
   auto canonical = ctx->generateCanonicalName(e->getValue());
+  if (!nesUnionKey.empty())
+    ctx->cache->nesUnionKeys[canonical] = nesUnionKey;
   auto assign =
       N<AssignStmt>(N<IdExpr>(canonical), stmt->getRhs(), stmt->getTypeExpr());
   assign->getLhs()->cloneAttributesFrom(stmt->getLhs());
@@ -626,8 +638,35 @@ Stmt *TypecheckVisitor::transformUpdate(AssignStmt *stmt) {
   }
 
   // Case: wrap expressions if needed (e.g. floats or optionals)
-  if (wrapExpr(&stmt->rhs, stmt->getLhs()->getType()))
-    unify(stmt->getRhs()->getType(), stmt->getLhs()->getType());
+  // NES: if the value does not fit the type of a local variable with a union hint key, add a union hint of both types
+  // (see Cache::nesUnionHints), and report the error. The caller type checks the code again with the hint.
+  std::string nesUnionKey;
+  if (auto id = cast<IdExpr>(stmt->getLhs()))
+    if (auto k = in(ctx->cache->nesUnionKeys, id->getValue()))
+      nesUnionKey = *k;
+  // A value that is no member of the variable's union would be a run-time error of Union._new: a compile error.
+  if (!nesUnionKey.empty())
+    if (auto lu = realize(stmt->getLhs()->getType()); lu && lu->getUnion())
+      if (auto rv = realize(stmt->getRhs()->getType()->getStatic()
+                                ? stmt->getRhs()->getType()->getStatic()->getNonStaticType()
+                                : stmt->getRhs()->getType());
+          rv && !rv->getUnion() && !rv->getFunc()) {
+        bool member = false;
+        for (auto *m : lu->getUnion()->getRealizationTypes())
+          member |= m->unify(rv, nullptr) >= 0;
+        if (!member) {
+          nesAddUnionHint(nesUnionKey, lu, rv);
+          E(Error::TYPE_UNIFY, stmt->getRhs(), rv->prettyString(), lu->prettyString());
+        }
+      }
+  try {
+    if (wrapExpr(&stmt->rhs, stmt->getLhs()->getType()))
+      unify(stmt->getRhs()->getType(), stmt->getLhs()->getType());
+  } catch (const exc::ParserException &) {
+    if (!nesUnionKey.empty())
+      nesAddUnionHint(nesUnionKey, stmt->getLhs()->getType(), stmt->getRhs()->getType());
+    throw;
+  }
   if (stmt->getRhs()->isDone() && realize(stmt->getLhs()->getType()))
     stmt->setDone();
 
@@ -1006,6 +1045,94 @@ types::ClassType *TypecheckVisitor::nesSuperBase(types::ClassType *ct, const std
         return base.get();
   }
   return nullptr;
+}
+
+namespace {
+/// NES: the name of a realized type for a union hint: canonical class names (`Value` of a plugin module is not
+/// visible in the user code by its short name) with the type arguments in brackets, as
+/// `std.internal.types.collections.dict.Dict[str,int]`. Empty for a function, a static type or a static argument.
+std::string nesHintName(types::Type *t) {
+  auto c = t->getClass();
+  if (!c || t->getFunc() || t->getStatic())
+    return "";
+  std::vector<std::string> args;
+  for (auto &g : c->generics) {
+    if (g.staticKind || !g.type)
+      return "";
+    auto a = nesHintName(g.type.get());
+    if (a.empty())
+      return "";
+    args.push_back(a);
+  }
+  return args.empty() ? c->name : fmt::format("{}[{}]", c->name, join(args, ","));
+}
+} // namespace
+
+/// NES: adds the types of the variable (lhs) and of the value that does not fit it (rhs) to the union hint of the
+/// variable (see Cache::nesUnionHints). Adds nothing if a type cannot be realized or is a function or a type.
+void TypecheckVisitor::nesAddUnionHint(const std::string &key, types::Type *lhs, types::Type *rhs) {
+  std::vector<std::string> names;
+  auto add = [&](types::Type *t) {
+    if (auto st = t->getStatic())
+      t = st->getNonStaticType();
+    types::Type *r = nullptr;
+    try {
+      r = realize(t);
+    } catch (const exc::ParserException &) {
+      return false;
+    }
+    if (!r || r->getFunc() || !r->getClass() || r->is(TYPE_TYPE))
+      return false;
+    std::vector<types::Type *> members{r};
+    if (auto u = r->getUnion())
+      members = u->getRealizationTypes();
+    for (auto *m : members) {
+      auto n = nesHintName(m);
+      if (n.empty())
+        return false;
+      names.push_back(n);
+    }
+    return true;
+  };
+  if (!add(lhs) || !add(rhs))
+    return;
+  auto &hint = ctx->cache->nesUnionHints[key];
+  for (auto &n : names)
+    if (std::find(hint.begin(), hint.end(), n) == hint.end())
+      hint.push_back(n);
+}
+
+/// NES: the type expression `Union[T1, ..., Tn]` of a union hint (see Cache::nesUnionHints), or nullptr if a type
+/// name of the hint does not name a type here.
+Expr *TypecheckVisitor::nesUnionTypeExpr(const std::vector<std::string> &names, const SrcInfo &srcInfo) {
+  // Parses a name of nesHintName: Name or Name[Arg,...].
+  std::function<Expr *(const std::string &, size_t &)> parse = [&](const std::string &s, size_t &i) -> Expr * {
+    auto j = s.find_first_of("[,]", i);
+    auto name = s.substr(i, j == std::string::npos ? std::string::npos : j - i);
+    i = j == std::string::npos ? s.size() : j;
+    Expr *id = N<IdExpr>(name);
+    id->setSrcInfo(srcInfo);
+    if (i < s.size() && s[i] == '[') {
+      std::vector<Expr *> args;
+      do {
+        i++;
+        args.push_back(parse(s, i));
+      } while (i < s.size() && s[i] == ',');
+      i++; // ]
+      id = N<IndexExpr>(id, args.size() == 1 ? args[0] : N<TupleExpr>(args));
+    }
+    return id;
+  };
+  std::vector<Expr *> members;
+  for (auto &n : names) {
+    size_t i = 0;
+    members.push_back(parse(n, i));
+  }
+  try {
+    return transformType(N<IndexExpr>(N<IdExpr>("Union"), N<TupleExpr>(members)));
+  } catch (const exc::ParserException &) {
+    return nullptr;
+  }
 }
 
 } // namespace codon::ast

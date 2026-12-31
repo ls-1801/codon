@@ -167,10 +167,29 @@ void TypecheckVisitor::visit(ForStmt *stmt) {
   auto var = cast<IdExpr>(stmt->getVar());
   seqassert(var, "corrupt for variable: {}", *(stmt->getVar()));
 
+  // NES: a loop variable of a Python function has a union hint key (see Cache::nesUnionHints). With a hint, the loop
+  // binds a temporary variable, and the body starts with the first binding `x = tmp`, which makes x the Union.
+  std::string nesUnionKey;
+  if (!var->hasAttribute(Attr::ExprDominated) && !var->hasAttribute(Attr::ExprDominatedUsed) &&
+      ctx->inFunction() && endswith(var->getSrcInfo().file, ".py")) {
+    auto si = var->getSrcInfo();
+    nesUnionKey = fmt::format("{}:{}:{}", si.file, si.line, si.col);
+    if (in(ctx->cache->nesUnionHints, nesUnionKey)) {
+      auto first = N<IdExpr>(var->getValue());
+      first->setSrcInfo(si);
+      var = N<IdExpr>(ctx->cache->getTemporaryVar("for"));
+      stmt->suite = N<SuiteStmt>(N<AssignStmt>(first, N<IdExpr>(var->getValue())), stmt->getSuite());
+      stmt->var = var;
+      nesUnionKey.clear();
+    }
+  }
   if (!var->hasAttribute(Attr::ExprDominated) &&
       !var->hasAttribute(Attr::ExprDominatedUsed)) {
+    auto canonical = ctx->generateCanonicalName(var->getValue());
+    if (!nesUnionKey.empty())
+      ctx->cache->nesUnionKeys[canonical] = nesUnionKey;
     ctx->addVar(
-        getUnmangledName(var->getValue()), ctx->generateCanonicalName(var->getValue()),
+        getUnmangledName(var->getValue()), canonical,
         stmt->getVar()->getType() ? stmt->getVar()->getType()->shared_from_this()
                                   : instantiateUnbound(),
         getTime());
