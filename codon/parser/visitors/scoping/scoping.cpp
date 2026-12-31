@@ -807,6 +807,8 @@ bool nesAlwaysLeaves(SuiteStmt *suite) {
 /// `x = None` ... `if x is None: break` ... `items.append(x)` makes a List[Optional[T]]. In a Python file:
 ///   `if x is None: <block that always leaves>` -> the statements after it use `x' = __nes_narrow__(x)`
 ///   `if x is not None: <body>`                 -> the body uses `x' = __nes_narrow__(x)`
+///   `if x: <body>`, `if x and ...: <body>`     -> the body uses `x' = __nes_narrow__(x)` (a None is false)
+///   `if not x: <block that always leaves>`     -> the statements after it use `x' = __nes_narrow__(x)`
 /// __nes_narrow__ unwraps an Optional and returns any other value as it is. The renaming stops before the first statement
 /// that binds x again. Not when a nested function, lambda or class of the function mentions x.
 struct NesNarrowing {
@@ -851,6 +853,16 @@ struct NesNarrowing {
     return assign;
   }
 
+  /// The names that must be true for a condition to be true: `x`, and the names of each operand of `and`.
+  static void truthyNames(Expr *e, std::vector<std::string> &names) {
+    if (auto id = cast<IdExpr>(e))
+      names.push_back(id->getValue());
+    else if (auto b = cast<BinaryExpr>(e); b && b->getOp() == "&&") {
+      truthyNames(b->getLhs(), names);
+      truthyNames(b->getRhs(), names);
+    }
+  }
+
   void walk(SuiteStmt *suite) {
     if (!suite)
       return;
@@ -871,6 +883,22 @@ struct NesNarrowing {
             auto body = ifs->getIf();
             if (renameRest(body, 0, x, to))
               (*body)[0] = cache->N<SuiteStmt>(narrowed(x, to, ifs->getSrcInfo()), (*body)[0]);
+          }
+        } else if (std::vector<std::string> names; truthyNames(ifs->getCond(), names), !names.empty()) {
+          auto body = ifs->getIf();
+          for (auto &x : names)
+            if (body && !body->empty() && !binds(cache->N<ExprStmt>(ifs->getCond()), x) && !closureMentions(x)) {
+              auto to = fmt::format("__nes_narrow_{}_{}", x, counter++);
+              if (renameRest(body, 0, x, to))
+                (*body)[0] = cache->N<SuiteStmt>(narrowed(x, to, ifs->getSrcInfo()), (*body)[0]);
+            }
+        } else if (auto u = cast<UnaryExpr>(ifs->getCond()); u && u->getOp() == "!" && cast<IdExpr>(u->getExpr())) {
+          auto x = cast<IdExpr>(u->getExpr())->getValue();
+          if (!ifs->getElse() && nesAlwaysLeaves(ifs->getIf()) && i + 1 < suite->size() && !binds(ifs, x) &&
+              !closureMentions(x)) {
+            auto to = fmt::format("__nes_narrow_{}_{}", x, counter++);
+            if (renameRest(suite, i + 1, x, to))
+              (*suite)[i] = cache->N<SuiteStmt>(ifs, narrowed(x, to, ifs->getSrcInfo()));
           }
         }
         walk(ifs->getIf());
@@ -905,8 +933,10 @@ struct NesNarrowing {
 ///     the statements after the if statement are copied to the end of each branch that does not always leave (tail
 ///     duplication), and a branch that rebinds x uses x' from that assignment on. Codon resolves a type test at compile
 ///     time and drops the branch that is not taken, so only one copy is compiled.
-/// Only in the body of the function and in branches of if statements (not in loops, try or with), and in a branch only
-/// when no statement after the enclosing if statements mentions x. Not for a name of a nested function, lambda or class, nor for a
+/// In the body of the function, in branches of if statements and in loop bodies (not in try or with); in a branch only
+/// when no statement after the enclosing blocks mentions x; in a loop body only for names that each iteration binds
+/// before it reads them. In a branch or a loop body, a rebinding `x = E` also gives x a new variable to the end of the
+/// block. Not for a name of a nested function, lambda or class, nor for a
 /// global or nonlocal name. At most four copies per function.
 struct NesRetyping {
   Cache *cache = nullptr;
