@@ -585,6 +585,9 @@ types::Type *TypecheckVisitor::realizeFunc(types::FuncType *type, bool force) {
         ctx->addType(un, varName, instantiateTypeVar(extractClassGeneric(at.get())));
       } else {
         ctx->addVar(un, varName, std::make_shared<LinkType>(at));
+        // NES: a parameter of a Python function has a union hint key (see Cache::nesUnionHints).
+        if (endswith(ast->getSrcInfo().file, ".py") && !startswith(un, "*"))
+          ctx->cache->nesUnionKeys[varName] = nesParameterHintKey(ast->getSrcInfo(), un);
       }
     } else {
       if (startswith(un, "$")) {

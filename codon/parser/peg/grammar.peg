@@ -805,7 +805,7 @@ STRING <- <NAME? STR> {
     p.prefix = "b";
   } else if (lower != "r") {
     if (lower == "b") p.prefix = "b";
-    p.value = unescape(p.value);
+    p.value = unescape(p.value, p.prefix == "b");
   } else {
     p.prefix = "";
   }
@@ -820,7 +820,7 @@ STRING__PREDICATE {
   for (auto &c : lower) c = std::tolower(c);
   if (lower != "r" && lower != "rb" && lower != "br")
     try {
-      p.value = unescape(p.value);
+      p.value = unescape(p.value, p.prefix == "b");
     } catch (std::invalid_argument &e) {
       MSG = "invalid code in a string";
       return false;

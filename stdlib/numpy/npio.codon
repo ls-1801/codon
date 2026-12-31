@@ -18,7 +18,15 @@ _PROT_EXEC: Literal[int] = 4
 _MAP_SHARED: Literal[int] = 1
 _MAP_PRIVATE: Literal[int] = 2
 
-_MAGIC_PREFIX: Literal[str] = '\x93NUMPY'
+# NES: the magic bytes of the file format, with the raw byte 0x93: a str literal holds code points, so '\x93' is the two
+# UTF-8 bytes of U+0093.
+def _magic_prefix() -> str:
+    data = Ptr[byte](6)
+    data[0] = byte(0x93)
+    str.memcpy(data + 1, "NUMPY".ptr, 5)
+    return str(data, 6)
+
+_MAGIC_PREFIX = _magic_prefix()
 _ARRAY_ALIGN: Literal[int] = 64
 
 ##################

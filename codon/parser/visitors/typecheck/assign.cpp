@@ -1122,6 +1122,9 @@ std::string nesHintName(Cache *cache, types::Type *t) {
 }
 } // namespace
 
+/// NES: the name of a type in a union hint (see nesHintName), for the other typecheck files.
+std::string nesTypeHintName(Cache *cache, types::Type *t) { return nesHintName(cache, t); }
+
 /// NES: adds the types of the variable (lhs) and of the value that does not fit it (rhs) to the union hint of the
 /// variable (see Cache::nesUnionHints). Adds nothing if a type cannot be realized or is a function or a type.
 void TypecheckVisitor::nesAddUnionHint(const std::string &key, types::Type *lhs, types::Type *rhs) {
@@ -1140,6 +1143,17 @@ void TypecheckVisitor::nesAddUnionHint(const std::string &key, types::Type *lhs,
     std::vector<types::Type *> members{r};
     if (auto u = r->getUnion())
       members = u->getRealizationTypes();
+    // An Optional[T] is T and NoneType in the union (a Union with an Optional member cannot take an Optional value).
+    std::vector<types::Type *> flat;
+    for (auto *m : members) {
+      if (m->is(TYPE_OPTIONAL)) {
+        flat.push_back(extractClassGeneric(m));
+        flat.push_back(realize(getStdLibType("NoneType")));
+      } else {
+        flat.push_back(m);
+      }
+    }
+    members = flat;
     for (auto *m : members) {
       auto n = nesHintName(ctx->cache, m);
       if (n.empty())
@@ -1154,6 +1168,16 @@ void TypecheckVisitor::nesAddUnionHint(const std::string &key, types::Type *lhs,
   for (auto &n : names)
     if (std::find(hint.begin(), hint.end(), n) == hint.end())
       hint.push_back(n);
+}
+
+/// NES: the union hint key of a parameter of a Python function (see Cache::nesUnionHints).
+std::string TypecheckVisitor::nesParameterHintKey(const SrcInfo &function, const std::string &parameter) {
+  return fmt::format("param:{}:{}:{}:{}", function.file, function.line, function.col, parameter);
+}
+
+/// NES: the hint key of the return annotation of a Python function (see Cache::nesUnionHints).
+std::string TypecheckVisitor::nesReturnHintKey(const SrcInfo &function) {
+  return fmt::format("return:{}:{}:{}", function.file, function.line, function.col);
 }
 
 /// NES: the index of the field of a key in a record class (see transformNesRecord), or -1.

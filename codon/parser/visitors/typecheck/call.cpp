@@ -144,6 +144,16 @@ void TypecheckVisitor::visit(CallExpr *expr) {
   if (isUnbound(expr->getExpr()))
     return; // delay
 
+  // NES: getattr with a name known only at run time, or with a default (see nesDynamicGetAttr).
+  if (auto id = cast<IdExpr>(expr->getExpr());
+      id && id->getValue() == getMangledFunc("std.internal.core", "getattr")) {
+    auto [handled, e] = nesDynamicGetAttr(expr);
+    if (handled) {
+      resultExpr = e;
+      return;
+    }
+  }
+
   auto [calleeFn, newExpr] = getCalleeFn(expr, part);
   // Transform `tuple(i for i in tup)` into a GeneratorExpr
   // that will be handled during the type checking.

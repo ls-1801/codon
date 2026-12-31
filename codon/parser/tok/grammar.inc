@@ -4950,7 +4950,7 @@ std::optional<StringExpr::String> Parser::r_string() {
         } else if (lower != "r") {
           if (lower == "b") p.prefix = "b";
           try {
-            p.value = unescape(p.value);
+            p.value = unescape(p.value, p.prefix == "b");
           } catch (std::invalid_argument &) {
             throw ParseError{"invalid code in a string", t};
           } catch (std::out_of_range &) {

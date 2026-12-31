@@ -43,11 +43,32 @@ class Union:
                             return Union._make(tag, Union._get_data(value, VT), U)
             raise TypeError("invalid union constructor")
         else:
+            # NES: an Optional[T] value for a union with the members T and NoneType (see nesAddUnionHint) gives its
+            # content, or None: isinstance(value, T) is true for it, but T cannot hold a None.
             for tag, T in static.vars_types(U, with_index=True):
                 if isinstance(value, T):
-                    return Union._make(tag, value, U)
+                    if not isinstance(value, Optional) or isinstance(T, Optional):
+                        return Union._make(tag, value, U)
+            if isinstance(value, Optional):
+                if value is None:
+                    for tag, T in static.vars_types(U, with_index=True):
+                        if isinstance(T, NoneType):
+                            return Union._make(tag, None, U)
+                else:
+                    return Union._new(value.__val__(), U)
             # TODO: make this static!
             raise TypeError("invalid union constructor")
+
+    # NES: `u is None` (an Optional[str] variable that later holds an int, see nesAddUnionHint).
+    def _is_none(union) -> bool:
+        for tag, T in static.vars_types(union, with_index=True):
+            if isinstance(T, NoneType):
+                if Union._get_tag(union) == tag:
+                    return True
+            elif isinstance(T, Optional):
+                if Union._get_tag(union) == tag:
+                    return Union._get_data(union, T) is None
+        return False
 
     def _get(union, T: type) -> T:
         for tag, TU in static.vars_types(union, with_index=True):

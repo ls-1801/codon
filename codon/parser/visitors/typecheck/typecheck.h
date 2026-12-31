@@ -379,6 +379,8 @@ public:
   types::ClassType *nesSuperBase(types::ClassType *, const std::string &);
   void nesAddUnionHint(const std::string &, types::Type *, types::Type *);
   Expr *nesUnionTypeExpr(const std::vector<std::string> &, const SrcInfo &);
+  static std::string nesParameterHintKey(const SrcInfo &, const std::string &);
+  static std::string nesReturnHintKey(const SrcInfo &);
   static std::string nesRecordHintKey(const std::string &, const std::string &);
   int nesRecordField(types::ClassType *, const std::string &);
   void nesMergeOverlay(Stmt *, Stmt *, const std::string &);
@@ -404,6 +406,7 @@ public:
   Expr *transformStaticLen(CallExpr *);
   Expr *transformHasAttr(CallExpr *);
   Expr *transformGetAttr(CallExpr *);
+  std::pair<bool, Expr *> nesDynamicGetAttr(CallExpr *);
   Expr *transformSetAttr(CallExpr *);
   Expr *transformCompileError(CallExpr *) const;
   Expr *transformTupleFn(CallExpr *);

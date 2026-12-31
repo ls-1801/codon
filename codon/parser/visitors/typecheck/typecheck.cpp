@@ -826,9 +826,23 @@ TypecheckVisitor::canWrapExpr(Type *exprType, Type *expectedType, FuncType *call
     fn = [&](Expr *expr) -> Expr * {
       return N<CallExpr>(N<IdExpr>(FN_OPTIONAL_UNWRAP), expr);
     };
+    // NES: a union with a NoneType member (an Optional[str] variable that later holds an int, see nesAddUnionHint)
+    // takes the Optional as it is: Union._new gives its content or None. Unwrapping first failed for a None.
+    types::Type *noneUnion = nullptr;
+    if (expectedClass->getUnion() && inPythonFile() && expectedClass->getUnion()->isSealed())
+      if (auto t = realize(expectedClass))
+        for (auto *m : t->getUnion()->getRealizationTypes())
+          if (m->is("NoneType"))
+            noneUnion = t;
+    if (noneUnion) {
+      type = noneUnion->shared_from_this();
+      fn = [this, type](Expr *expr) -> Expr * {
+        return N<CallExpr>(N<DotExpr>(N<IdExpr>("Union"), "_new"), expr, N<IdExpr>(type->realizedName()));
+      };
+    }
     // NES: an Optional[T] where a union with a member T is expected (a regex group `m[1]` for a parameter
     // `string: bytes | bytearray | str`, CPython's urllib.parse): unwrap, then make the union.
-    if (expectedClass->getUnion() && inPythonFile()) {
+    else if (expectedClass->getUnion() && inPythonFile()) {
       auto [ok, unionType, unionFn] = canWrapExpr(type.get(), expectedType, callee, allowUnwrap, false);
       if (ok && unionFn) {
         type = unionType;

@@ -1069,6 +1069,17 @@ struct NesRetyping {
       (*suite)[j] = rename.transform((*suite)[j]);
   }
 
+  /// The names that a block binds by `x = E` in a nested statement (an inner if, a loop body), not in defs, classes
+  /// or lambdas.
+  static void assignedNested(SuiteStmt *suite, std::vector<std::string> &names) {
+    if (!suite)
+      return;
+    nesForEachScopeStmt(suite, false, [&](Stmt *&s, bool nested) {
+      if (auto a = cast<AssignStmt>(s); nested && a && a->isAssignment() && !a->getTypeExpr())
+        targetNames(a->getLhs(), names);
+    });
+  }
+
   /// The names that a block binds by `x = E` as one of its own statements.
   static void assigned(SuiteStmt *suite, std::vector<std::string> &names) {
     for (size_t i = 0; suite && i < suite->size(); i++)
@@ -1168,6 +1179,8 @@ struct NesRetyping {
       std::vector<std::string> names;
       assigned(ifBlock, names);
       assigned(elseBlock, names);
+      assignedNested(ifBlock, names);
+      assignedNested(elseBlock, names);
       bool moved = false;
       std::vector<Stmt *> merges;
       for (auto &x : names) {
@@ -1199,12 +1212,19 @@ struct NesRetyping {
           renameFrom(suite, i + 1, x, to);
           continue;
         }
-        if (!(atIf >= 0 && reachIf) && !(atElse >= 0 && reachElse))
-          continue;
-        // A branch that binds x only in a nested statement (an elif) would set x and not x'.
+        // A branch that binds x only in a nested statement (an elif, an inner if: dbmdz_parse_facebook_links rebinds
+        // its str parameter to a list there): a merge variable `x' = x` before the if statement, and x' for every
+        // mention of x in the if statement and after it. x' starts with the value of x, so a read in a branch before
+        // the rebinding reads the same value.
         bool nestedBinding = (reachIf && atIf < 0 && binds(ifBlock, x)) ||
                              (reachElse && atElse < 0 && elseBlock && binds(elseBlock, x));
-        if ((!isTypeTest(ifs->getCond()) || copies >= maxCopies) && nestedBinding)
+        if ((!isTypeTest(ifs->getCond()) || copies >= maxCopies) && nestedBinding) {
+          merges.push_back(cache->N<AssignStmt>(cache->N<IdExpr>(to), cache->N<IdExpr>(x)));
+          merges.back()->setSrcInfo(ifs->getSrcInfo());
+          renameFrom(suite, i, x, to);
+          continue;
+        }
+        if (!(atIf >= 0 && reachIf) && !(atElse >= 0 && reachElse))
           continue;
         if (!isTypeTest(ifs->getCond()) || copies >= maxCopies) {
           // A merge variable: `x' = x` before the if statement (x' starts with the type of x, an Optional stays one),

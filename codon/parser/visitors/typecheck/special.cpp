@@ -785,12 +785,20 @@ Expr *TypecheckVisitor::transformHasAttr(CallExpr *expr) {
   }
 
   if (typ->getUnion()) {
+    // NES: a method of the Union class itself (__repr__, __iter__, see union.codon) exists for every value.
+    if (args.size() <= 1 && !findMethod(typ->getClass(), member).empty())
+      return transform(N<BoolExpr>(true));
     Expr *cond = nullptr;
     auto unionTypes = typ->getUnion()->getRealizationTypes();
     for (auto &unionType : unionTypes) {
       auto tu = realize(unionType);
       if (!tu)
         return nullptr;
+      // NES: a member without the attribute adds no run-time test; with no such member, hasattr is a static False, so
+      // that the code it guards is not compiled (`value.__nes_str__()` for a Union[List[str], str]).
+      if (args.size() <= 1 && tu->getClass() && !tu->is("NamedTuple") && findMethod(tu->getClass(), member).empty() &&
+          !findMember(tu->getClass(), member))
+        continue;
       auto te = N<IdExpr>(tu->getClass()->realizedName());
       auto e = N<BinaryExpr>(
           N<CallExpr>(N<IdExpr>("isinstance"), (*expr)[0].getExpr(), te), "&&",
@@ -836,6 +844,159 @@ Expr *TypecheckVisitor::transformGetAttr(CallExpr *expr) {
     E(Error::DOT_NO_ATTR, expr, val->prettyString(), name);
   }
   return transform(N<DotExpr>(expr->begin()->getExpr(), name));
+}
+
+std::string nesTypeHintName(Cache *cache, types::Type *t);
+
+/// NES: `getattr(obj, name)` whose name is known only at run time (`getattr(parsed, part)` of a urlparse result), and
+/// `getattr(obj, name, default)`. Codon's getattr needs a static name. A run-time name becomes a test of the name
+/// against the public fields and properties of the object's class (names without a leading underscore; methods are not
+/// candidates): the matching one gives the value, else AttributeError (or the default). The result has the type of the
+/// candidates and the default; a None or an Optional[T] among them makes it Optional, and several types make it a Union. A static name with a default becomes
+/// `getattr(obj, name) if hasattr(obj, name) else default`.
+/// Returns {false, nullptr} for the plain `getattr(obj, "name")`, {true, nullptr} to wait for the argument types.
+std::pair<bool, Expr *> TypecheckVisitor::nesDynamicGetAttr(CallExpr *expr) {
+  if (expr->size() != 2 && expr->size() != 3)
+    return {false, nullptr};
+  for (auto &a : *expr)
+    if (!a.getName().empty() || cast<StarExpr>(a.getExpr()) || cast<KeywordStarExpr>(a.getExpr()))
+      return {false, nullptr};
+  auto *nameExpr = (*expr)[1].value = transform((*expr)[1].getExpr());
+  if (isUnbound(nameExpr))
+    return {true, nullptr};
+  bool staticName = nameExpr->getType()->getStatic() &&
+                    nameExpr->getType()->getStatic()->getStaticKind() == LiteralKind::String;
+  if (staticName && expr->size() == 2)
+    return {false, nullptr};
+  auto *obj = (*expr)[0].value = transform((*expr)[0].getExpr());
+  if (isUnbound(obj))
+    return {true, nullptr};
+  auto objVar = getTemporaryVar("obj");
+  if (staticName) {
+    auto name = getStrLiteral(nameExpr->getType());
+    return {true, transform(N<StmtExpr>(
+                      N<AssignStmt>(N<IdExpr>(objVar), obj),
+                      N<IfExpr>(N<CallExpr>(N<IdExpr>("hasattr"), N<IdExpr>(objVar), N<StringExpr>(name)),
+                                N<CallExpr>(N<IdExpr>("getattr"), N<IdExpr>(objVar), N<StringExpr>(name)),
+                                (*expr)[2].getExpr())))};
+  }
+  auto cls = obj->getClassType();
+  if (!cls || !cls->canRealize())
+    return {true, nullptr};
+  if (!realize(cls))
+    return {true, nullptr};
+
+  std::vector<std::string> names;
+  for (auto &f : getClassFields(cls))
+    if (!startswith(f.name, "_") && !in(names, f.name))
+      names.push_back(f.name);
+  if (auto c = getClass(cls)) {
+    std::vector<std::string> properties;
+    for (const auto &[n, ofnn] : c->methods) {
+      if (startswith(n, "_") || in(names, n))
+        continue;
+      auto fn = getFunction(getOverloads(ofnn).back());
+      if (fn && fn->ast && fn->ast->hasAttribute(Attr::Property))
+        properties.push_back(n);
+    }
+    std::ranges::sort(properties);
+    for (auto &n : properties)
+      names.push_back(n);
+  }
+
+  // The type of each candidate, from a transform of `obj.name` on a copy of the (side-effect free) object variable.
+  std::vector<std::string> typeNames;
+  std::vector<types::TypePtr> types;
+  auto addType = [&](types::Type *t) -> bool {
+    auto rt = realize(t);
+    if (!rt)
+      return false;
+    auto hn = nesTypeHintName(ctx->cache, rt);
+    if (hn.empty())
+      E(Error::CUSTOM, expr, "getattr with a name known only at run time: cannot use the type '{}'",
+        rt->prettyString());
+    if (!in(typeNames, hn)) {
+      typeNames.push_back(hn);
+      types.push_back(rt->shared_from_this());
+    }
+    return true;
+  };
+  for (auto &n : names) {
+    auto *dot = transform(N<DotExpr>(clone(obj), n));
+    if (!addType(dot->getType()))
+      return {true, nullptr};
+  }
+  // A None default has the open type Optional[T]: it only makes the result Optional.
+  bool noneDefault = expr->size() == 3 && cast<NoneExpr>((*expr)[2].getExpr());
+  if (expr->size() == 3 && !noneDefault) {
+    auto *def = (*expr)[2].value = transform((*expr)[2].getExpr());
+    if (isUnbound(def))
+      return {true, nullptr};
+    if (!addType(def->getType()))
+      return {true, nullptr};
+  }
+  // None and Optional[T] make the result Optional; the other types form a Union.
+  bool hasNone = noneDefault;
+  std::vector<types::Type *> inner;
+  std::vector<std::string> innerNames;
+  for (auto &t : types) {
+    types::Type *it = t.get();
+    if (it->is("NoneType")) {
+      hasNone = true;
+      continue;
+    }
+    if (it->is(TYPE_OPTIONAL)) {
+      hasNone = true;
+      it = extractClassGeneric(it);
+    }
+    auto hn = nesTypeHintName(ctx->cache, it);
+    if (!in(innerNames, hn)) {
+      innerNames.push_back(hn);
+      inner.push_back(it);
+    }
+  }
+  Expr *resultType = nullptr;
+  if (inner.empty()) {
+    resultType = N<IdExpr>("NoneType");
+  } else if (inner.size() == 1) {
+    resultType = N<IdExpr>(inner[0]->getClass()->realizedName());
+    if (hasNone)
+      resultType = N<IndexExpr>(N<IdExpr>(TYPE_OPTIONAL), resultType);
+  } else {
+    if (hasNone)
+      innerNames.push_back("NoneType");
+    resultType = nesUnionTypeExpr(innerNames, expr->getSrcInfo());
+    if (!resultType)
+      E(Error::CUSTOM, expr, "getattr with a name known only at run time: no common type for the attributes of '{}'",
+        cls->prettyString());
+  }
+
+  auto nameVar = getTemporaryVar("name");
+  auto resultVar = getTemporaryVar("attr");
+  // The branches update the result variable (a plain assignment would make a new variable in each branch).
+  auto update = [&](Expr *value) {
+    auto a = N<AssignStmt>(N<IdExpr>(resultVar), value);
+    a->setUpdate();
+    return a;
+  };
+  Stmt *chain = nullptr;
+  if (expr->size() == 3) {
+    chain = update((*expr)[2].getExpr());
+  } else {
+    auto message = N<BinaryExpr>(
+        N<StringExpr>(fmt::format("'{}' object has no attribute '", getUserFacingName(cls->name))), "+",
+        N<BinaryExpr>(N<IdExpr>(nameVar), "+", N<StringExpr>("'")));
+    chain = N<ThrowStmt>(N<CallExpr>(N<IdExpr>("AttributeError"), message));
+  }
+  for (auto it = names.rbegin(); it != names.rend(); ++it)
+    chain = N<IfStmt>(N<BinaryExpr>(N<IdExpr>(nameVar), "==", N<StringExpr>(*it)),
+                      update(N<DotExpr>(N<IdExpr>(objVar), *it)), chain);
+  std::vector<Stmt *> stmts;
+  stmts.push_back(N<AssignStmt>(N<IdExpr>(objVar), obj));
+  stmts.push_back(N<AssignStmt>(N<IdExpr>(nameVar), nameExpr));
+  stmts.push_back(N<AssignStmt>(N<IdExpr>(resultVar), nullptr, resultType));
+  stmts.push_back(chain);
+  return {true, transform(N<StmtExpr>(stmts, N<IdExpr>(resultVar)))};
 }
 
 /// Transform setattr method to a AssignMemberStmt.

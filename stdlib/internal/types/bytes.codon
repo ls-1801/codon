@@ -47,6 +47,117 @@ def _bytes_valid_utf8(data: Ptr[byte], size: int) -> bool:
     return True
 
 
+def _bytes_codec(encoding: str) -> int:
+    """0: UTF-8, 1: ASCII, 2: Latin-1, with the aliases of CPython's encodings package."""
+    name = encoding.lower().replace("_", "-").replace(" ", "-")
+    if name in ("utf-8", "utf8", "u8", "utf", "cp65001"):
+        return 0
+    if name in ("ascii", "us-ascii", "646", "us"):
+        return 1
+    if name in ("latin-1", "latin1", "iso-8859-1", "iso8859-1", "8859", "cp819", "l1", "latin", "iso-ir-100"):
+        return 2
+    raise LookupError("unknown encoding: " + encoding)
+
+
+def _bytes_utf8_sequence(data: Ptr[byte], size: int, position: int) -> int:
+    """The length of the valid UTF-8 sequence at position, or minus the length of the maximal invalid subpart, which
+    CPython's error handlers replace as one unit: 1 for an invalid start byte, else the valid prefix of the sequence."""
+    lead = int(data[position])
+    if lead < 0x80:
+        return 1
+    if 0xC2 <= lead <= 0xDF:
+        count, low, high = 1, 0x80, 0xBF
+    elif 0xE0 <= lead <= 0xEF:
+        count = 2
+        low = 0xA0 if lead == 0xE0 else 0x80
+        high = 0x9F if lead == 0xED else 0xBF
+    elif 0xF0 <= lead <= 0xF4:
+        count = 3
+        low = 0x90 if lead == 0xF0 else 0x80
+        high = 0x8F if lead == 0xF4 else 0xBF
+    else:
+        return -1
+    if position + 1 >= size:
+        return -1
+    second = int(data[position + 1])
+    if second < low or second > high:
+        return -1
+    for k in range(2, count + 1):
+        if position + k >= size or int(data[position + k]) & 0xC0 != 0x80:
+            return -k
+    return count + 1
+
+
+def _bytes_utf8_reason(data: Ptr[byte], size: int, position: int, length: int) -> str:
+    lead = int(data[position])
+    if lead < 0xC2 or lead > 0xF4:
+        return "invalid start byte"
+    if position + length >= size:
+        return "unexpected end of data"
+    return "invalid continuation byte"
+
+
+def _bytes_decode_latin1(data: Ptr[byte], size: int) -> str:
+    extra = 0
+    for position in range(size):
+        if int(data[position]) >= 0x80:
+            extra += 1
+    if extra == 0:
+        return str(data, size)
+    out = Ptr[byte](size + extra)
+    length = 0
+    for position in range(size):
+        value = int(data[position])
+        if value < 0x80:
+            out[length] = byte(value)
+            length += 1
+        else:
+            out[length] = byte(0xC0 | (value >> 6))
+            out[length + 1] = byte(0x80 | (value & 0x3F))
+            length += 2
+    return str(out, length)
+
+
+def _bytes_decode_slow(data: Ptr[byte], size: int, codec: int, errors: str) -> str:
+    """UTF-8 or ASCII with errors: the error handler gets each maximal invalid subpart."""
+    encoding = "utf-8" if codec == 0 else "ascii"
+    parts = List[str]()
+    start = 0
+    position = 0
+    while position < size:
+        if codec == 0:
+            length = _bytes_utf8_sequence(data, size, position)
+        else:
+            length = 1 if int(data[position]) < 0x80 else -1
+        if length > 0:
+            position += length
+            continue
+        bad = -length
+        if errors == "strict":
+            reason = (_bytes_utf8_reason(data, size, position, bad) if codec == 0 else "ordinal not in range(128)")
+            raise UnicodeDecodeError(encoding, data, position, position + bad, reason)
+        parts.append(str(data + start, position - start))
+        if errors == "replace":
+            parts.append("\ufffd")
+        elif errors == "backslashreplace":
+            for k in range(bad):
+                parts.append("\\x" + _bytes_hex_pair(int(data[position + k])))
+        elif errors != "ignore":
+            if errors == "surrogateescape" or errors == "surrogatepass":
+                raise ValueError("bytes.decode: the error handler '" + errors +
+                                 "' needs lone surrogates, which a Codon str cannot hold")
+            raise LookupError("unknown error handler name '" + errors + "'")
+        position += bad
+        start = position
+    parts.append(str(data + start, size - start))
+    return "".join(parts)
+
+
+def _bytes_hex_pair(value: int) -> str:
+    digits = "0123456789abcdef"
+    return digits[value >> 4] + digits[value & 0xF]
+
+
 class bytes:
     """Holds its bytes in a str and works on the bytes: the str methods (unicode plugin) work on code points, so these
     methods use the fields .ptr and .len of the str."""
@@ -214,11 +325,16 @@ class bytes:
         return bytes(self._value._replace(old._value, new._value, -1))
 
     def decode(self, encoding: str = "utf-8", errors: str = "strict") -> str:
-        if encoding.lower() not in ("utf-8", "utf8") or errors != "strict":
-            raise ValueError("bytes.decode only supports strict UTF-8")
-        if not _bytes_valid_utf8(self._value.ptr, self._value.len):
-            raise ValueError("invalid UTF-8")
-        return self._value
+        """UTF-8, ASCII and Latin-1 with the error handlers strict, replace, ignore and backslashreplace, as in
+        CPython. A str holds UTF-8, so surrogateescape (lone surrogates) is not available."""
+        codec = _bytes_codec(encoding)
+        data = self._value.ptr
+        size = self._value.len
+        if codec == 0 and _bytes_valid_utf8(data, size):
+            return self._value
+        if codec == 2:
+            return _bytes_decode_latin1(data, size)
+        return _bytes_decode_slow(data, size, codec, errors)
 
     def hex(self) -> str:
         digits = "0123456789abcdef"

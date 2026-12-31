@@ -905,6 +905,12 @@ Expr *TypecheckVisitor::transformBinaryIs(const BinaryExpr *expr) {
   if (cast<NoneExpr>(expr->getRhs())) {
     if (extractClassType(expr->getLhs())->is("NoneType"))
       return transform(N<BoolExpr>(true));
+    // NES: a union with a NoneType (or Optional) member is None when that member is active (see Union._is_none).
+    if (extractClassType(expr->getLhs())->getUnion()) {
+      if (expr->getType()->getUnbound() && expr->getType()->getStaticKind())
+        expr->getType()->getUnbound()->staticKind = LiteralKind::Runtime;
+      return transform(N<CallExpr>(N<DotExpr>(N<IdExpr>("Union"), "_is_none"), expr->getLhs()));
+    }
     if (!extractClassType(expr->getLhs())->is(TYPE_OPTIONAL)) {
       // lhs is not optional: `return False`
       return transform(N<BoolExpr>(false));

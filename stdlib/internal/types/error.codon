@@ -91,6 +91,36 @@ class ValueError(Exception):
         super().__init__(repr((first, second) + rest))
         self.python_type = self.__class__._pytype
 
+# NES: UnicodeError and UnicodeDecodeError as in CPython; bytes.decode raises UnicodeDecodeError with CPython's message.
+class UnicodeError(ValueError):
+    _pytype: ClassVar[cobj] = cobj()
+    def __init__(self, message: str = ""):
+        super().__init__(message)
+        self.python_type = self.__class__._pytype
+
+class UnicodeDecodeError(UnicodeError):
+    _pytype: ClassVar[cobj] = cobj()
+    encoding: str
+    start: int
+    end: int
+    reason: str
+
+    def __init__(self, encoding: str, data: Ptr[byte], start: int, end: int, reason: str):
+        if end - start == 1:
+            position = "byte 0x" + _error_hex_byte(int(data[start])) + " in position " + str(start)
+        else:
+            position = "bytes in position " + str(start) + "-" + str(end - 1)
+        super().__init__("'" + encoding + "' codec can't decode " + position + ": " + reason)
+        self.python_type = self.__class__._pytype
+        self.encoding = encoding
+        self.start = start
+        self.end = end
+        self.reason = reason
+
+def _error_hex_byte(value: int) -> str:
+    digits = "0123456789abcdef"
+    return digits[value >> 4] + digits[value & 0xF]
+
 class LookupError(Exception):
     _pytype: ClassVar[cobj] = cobj()
     def __init__(self, message: str = ""):

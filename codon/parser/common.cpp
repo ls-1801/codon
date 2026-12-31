@@ -187,10 +187,50 @@ std::string escape(const std::string &str) {
   }
   return r;
 }
-std::string unescape(const std::string &str) {
+namespace {
+/// NES: appends the UTF-8 form of a code point (see unescape).
+void appendUtf8(std::string &r, uint32_t code) {
+  if (code > 0x10FFFF)
+    throw std::invalid_argument("invalid code point");
+  if (code < 0x80) {
+    r += static_cast<char>(code);
+  } else if (code < 0x800) {
+    r += static_cast<char>(0xC0 | (code >> 6));
+    r += static_cast<char>(0x80 | (code & 0x3F));
+  } else if (code < 0x10000) {
+    r += static_cast<char>(0xE0 | (code >> 12));
+    r += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+    r += static_cast<char>(0x80 | (code & 0x3F));
+  } else {
+    r += static_cast<char>(0xF0 | (code >> 18));
+    r += static_cast<char>(0x80 | ((code >> 12) & 0x3F));
+    r += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+    r += static_cast<char>(0x80 | (code & 0x3F));
+  }
+}
+
+/// NES: the value of exactly n hex digits at str[i], as CPython requires for \x, \u and \U.
+uint32_t hexDigits(const std::string &str, size_t i, size_t n) {
+  if (i + n > str.size())
+    throw std::invalid_argument("truncated escape");
+  uint32_t code = 0;
+  for (size_t k = i; k < i + n; k++) {
+    if (!std::isxdigit(static_cast<unsigned char>(str[k])))
+      throw std::invalid_argument("truncated escape");
+    code = code * 16 + static_cast<uint32_t>(std::stoi(str.substr(k, 1), nullptr, 16));
+  }
+  return code;
+}
+} // namespace
+
+/// NES: in a str literal (bytes = false), \xhh, an octal escape, \uXXXX and \UXXXXXXXX give the UTF-8 form of their
+/// code point, as CPython's str holds code points (before, \xe9 gave the single byte 0xE9, and \u, \U stayed
+/// backslash text); \N{name} needs Unicode's name table and is rejected. In a bytes literal, \x and octal give one byte,
+/// and \u, \U, \N stay as written, as in CPython.
+std::string unescape(const std::string &str, bool bytes) {
   std::string r;
   r.reserve(str.size());
-  for (int i = 0; i < str.size(); i++) {
+  for (size_t i = 0; i < str.size(); i++) {
     if (str[i] == '\\' && i + 1 < str.size())
       switch(str[i + 1]) {
       case 'a': r += '\a'; i++; break;
@@ -203,20 +243,41 @@ std::string unescape(const std::string &str) {
       case '"': r += '\"'; i++; break;
       case '\'': r += '\''; i++; break;
       case '\\': r += '\\'; i++; break;
+      case '\n': i++; break; // a backslash at the end of a line continues the literal
       case 'x': {
-        if (i + 3 > str.size())
-          throw std::invalid_argument("invalid \\x code");
-        size_t pos = 0;
-        auto code = std::stoi(str.substr(i + 2, 2), &pos, 16);
-        r += static_cast<char>(code);
-        i += pos + 1;
+        auto code = hexDigits(str, i + 2, 2);
+        if (bytes)
+          r += static_cast<char>(code);
+        else
+          appendUtf8(r, code);
+        i += 3;
         break;
       }
+      case 'u':
+      case 'U': {
+        if (bytes) {
+          r += str[i];
+          break;
+        }
+        size_t n = str[i + 1] == 'u' ? 4 : 8;
+        appendUtf8(r, hexDigits(str, i + 2, n));
+        i += n + 1;
+        break;
+      }
+      case 'N':
+        if (bytes) {
+          r += str[i];
+          break;
+        }
+        throw std::invalid_argument("\\N{...} escapes are not supported");
       default:
         if (str[i + 1] >= '0' && str[i + 1] <= '7') {
           size_t pos = 0;
           auto code = std::stoi(str.substr(i + 1, 3), &pos, 8);
-          r += static_cast<char>(code);
+          if (bytes)
+            r += static_cast<char>(code & 0xFF);
+          else
+            appendUtf8(r, static_cast<uint32_t>(code));
           i += pos;
         } else {
           r += str[i];

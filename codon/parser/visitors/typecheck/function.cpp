@@ -299,11 +299,39 @@ void TypecheckVisitor::visit(ReturnStmt *stmt) {
       }
     }
 
-    // Wrap expression to match the return type
-    if (!ctx->getBase()->returnType->getUnbound())
-      if (!wrapExpr(&stmt->expr, ctx->getBase()->returnType.get())) {
-        return;
+    // NES: a return value that does not fit the annotated return type of a Python function adds a hint for the
+    // function's return (see Cache::nesUnionHints): the next type check ignores the annotation.
+    std::string nesReturnKey;
+    if (!isAsync && inPythonFile() && ctx->getBase()->func && ctx->getBase()->func->getReturn() &&
+        !ctx->getBase()->returnType->getUnbound())
+      nesReturnKey = nesReturnHintKey(ctx->getBase()->func->getSrcInfo());
+    auto nesRecordReturn = [&]() {
+      if (!nesReturnKey.empty())
+        nesAddUnionHint(nesReturnKey, ctx->getBase()->returnType.get(), stmt->getExpr()->getType());
+    };
+
+    // A union value for a return type that is no union would give its member of the return type, and raise at run time
+    // when another member is active (CPython returns the value as it is): a hint, and an error.
+    if (!nesReturnKey.empty()) {
+      auto vt = realize(stmt->getExpr()->getType());
+      auto rt = realize(ctx->getBase()->returnType.get());
+      if (vt && rt && vt->getUnion() && !rt->getUnion()) {
+        nesRecordReturn();
+        E(Error::TYPE_UNIFY, stmt->getExpr(), vt->prettyString(), rt->prettyString());
       }
+    }
+
+    // Wrap expression to match the return type
+    if (!ctx->getBase()->returnType->getUnbound()) {
+      try {
+        if (!wrapExpr(&stmt->expr, ctx->getBase()->returnType.get())) {
+          return;
+        }
+      } catch (const exc::ParserException &) {
+        nesRecordReturn();
+        throw;
+      }
+    }
 
     // Special case: partialize functions if we are returning them
     if (stmt->getExpr()->getType()->getFunc() &&
@@ -326,7 +354,12 @@ void TypecheckVisitor::visit(ReturnStmt *stmt) {
       unify(ctx->getBase()->returnType.get(),
             instantiateType(getStdLibType("Coroutine"), {stmt->getExpr()->getType()}));
     } else {
-      unify(ctx->getBase()->returnType.get(), stmt->getExpr()->getType());
+      try {
+        unify(ctx->getBase()->returnType.get(), stmt->getExpr()->getType());
+      } catch (const exc::ParserException &) {
+        nesRecordReturn();
+        throw;
+      }
     }
   }
 
@@ -678,6 +711,26 @@ void TypecheckVisitor::visit(FunctionStmt *stmt) {
     // Base type: `Function[[args,...], ret]`
     baseType = getFuncTypeBase(stmt->size() - explicits.size());
     ctx->typecheckLevel++;
+
+    // NES: a parameter of a Python function with a union hint (an assignment in the body gave it a value of another
+    // type, and NesRetyping in scoping gave the name no new variable) has the Union of the hint's types; CPython does
+    // not enforce the annotation. A return annotation with a hint (a return whose value does not fit it, as a
+    // `-> str` function that returns a list) is ignored. See Cache::nesUnionHints.
+    if (stmt->getSuite() && endswith(stmt->getSrcInfo().file, ".py")) {
+      // The signature reads the statement's parameters, the realization reads args: both get the Union.
+      for (size_t ai = 0; ai < args.size() && ai < stmt->size(); ai++) {
+        auto &a = args[ai];
+        auto pn = getUnmangledName(a.getName());
+        if (startswith(pn, "$"))
+          pn = pn.substr(1);
+        if (a.isValue() && !pn.empty() && pn[0] != '*')
+          if (auto hint = in(ctx->cache->nesUnionHints, nesParameterHintKey(stmt->getSrcInfo(), pn)))
+            if (auto u = nesUnionTypeExpr(*hint, stmt->getSrcInfo()))
+              a.type = (*stmt)[ai].type = u;
+      }
+      if (stmt->getReturn() && in(ctx->cache->nesUnionHints, nesReturnHintKey(stmt->getSrcInfo())))
+        stmt->ret = nullptr;
+    }
 
     // Parse arguments to the context. Needs to be done after adding generics
     // to support cases like `foo(a: T, T: type)`
