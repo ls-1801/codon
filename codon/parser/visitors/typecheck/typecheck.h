@@ -379,6 +379,8 @@ public:
   types::ClassType *nesSuperBase(types::ClassType *, const std::string &);
   void nesAddUnionHint(const std::string &, types::Type *, types::Type *);
   Expr *nesUnionTypeExpr(const std::vector<std::string> &, const SrcInfo &);
+  static std::string nesRecordHintKey(const std::string &, const std::string &);
+  int nesRecordField(types::ClassType *, const std::string &);
   void nesMergeOverlay(Stmt *, Stmt *, const std::string &);
   Stmt *nesHoistFunctionImports(Stmt *, const std::string &);
   bool nesIsDeferredLazyGlobal(types::Type *);
@@ -396,6 +398,7 @@ public:
   bool inPythonFile() const;
   /// NES: a dict literal with literal keys and values of different types as a record class.
   Expr *transformNesRecord(DictExpr *expr, bool *delay);
+  std::string nesRecordClass(const std::string &, const SrcInfo &);
   /// Whether a function body (without nested functions and classes) returns None, and whether it returns another value.
   static std::pair<bool, bool> returnKinds(Stmt *suite);
   Expr *transformStaticLen(CallExpr *);

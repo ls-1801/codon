@@ -344,6 +344,13 @@ Stmt *TypecheckVisitor::transformAssignment(AssignStmt *stmt, bool mustExist) {
                               b->getOp(), b->getRhs(), true)))));
       }
     }
+    // NES: a literal key of a record (see transformNesRecord) is its field: `row["k"] = v` sets the field.
+    if (auto key = cast<StringExpr>(idx->getIndex()); key && key->isSimple() && !mustExist) {
+      idx->expr = transform(idx->getExpr());
+      if (auto cls = idx->getExpr()->getClassType())
+        if (auto field = nesRecordField(cls, key->getValue()); field >= 0)
+          return transform(N<AssignMemberStmt>(idx->getExpr(), fmt::format("_f{}", field), stmt->getRhs()));
+    }
     return transform(N<ExprStmt>(N<CallExpr>(N<DotExpr>(idx->getExpr(), "__setitem__"),
                                              idx->getIndex(), stmt->getRhs())));
   }
@@ -750,9 +757,33 @@ void TypecheckVisitor::visit(AssignMemberStmt *stmt) {
               return transform(clean_clone(member->typeExpr));
             })));
     }
-    if (!wrapExpr(&stmt->rhs, ftyp.get()))
-      return;
-    unify(stmt->getRhs()->getType(), ftyp.get());
+    // NES: a field of a record (a dict literal with values of different types, see transformNesRecord) that gets a
+    // value of another type (`row["versions"] = sorted(row["versions"])` of a set) adds a union hint for the field of
+    // all records of these keys (see Cache::nesUnionHints), and reports the error. The caller type checks again.
+    std::string nesRecordKey;
+    for (auto &[signature, canonical] : ctx->cache->nesRecordClasses)
+      if (lhsClass->name == canonical)
+        nesRecordKey = nesRecordHintKey(signature, stmt->getMember());
+    if (!nesRecordKey.empty())
+      if (auto lu = realize(ftyp.get()); lu && lu->getUnion())
+        if (auto rv = realize(stmt->getRhs()->getType()); rv && !rv->getUnion() && !rv->getFunc()) {
+          bool member = false;
+          for (auto *m : lu->getUnion()->getRealizationTypes())
+            member |= m->unify(rv, nullptr) >= 0;
+          if (!member) {
+            nesAddUnionHint(nesRecordKey, lu, rv);
+            E(Error::TYPE_UNIFY, stmt->getRhs(), rv->prettyString(), lu->prettyString());
+          }
+        }
+    try {
+      if (!wrapExpr(&stmt->rhs, ftyp.get()))
+        return;
+      unify(stmt->getRhs()->getType(), ftyp.get());
+    } catch (const exc::ParserException &) {
+      if (!nesRecordKey.empty())
+        nesAddUnionHint(nesRecordKey, ftyp.get(), stmt->getRhs()->getType());
+      throw;
+    }
 
     if (stmt->getRhs()->isDone())
       stmt->setDone();
@@ -1053,20 +1084,41 @@ namespace {
 /// NES: the name of a realized type for a union hint: canonical class names (`Value` of a plugin module is not
 /// visible in the user code by its short name) with the type arguments in brackets, as
 /// `std.internal.types.collections.dict.Dict[str,int]`. Empty for a function, a static type or a static argument.
-std::string nesHintName(types::Type *t) {
+/// A record class (see transformNesRecord) is `__nes_record_<hex of its key list>`: a retry may need it before the
+/// dict literal that defines it.
+std::string nesHintName(Cache *cache, types::Type *t) {
   auto c = t->getClass();
   if (!c || t->getFunc() || t->getStatic())
     return "";
   std::vector<std::string> args;
+  std::string name = c->name;
+  for (auto &[signature, canonical] : cache->nesRecordClasses)
+    if (c->name == canonical) {
+      name = "__nes_record_";
+      for (unsigned char ch : signature)
+        name += fmt::format("{:02x}", ch);
+    }
+  if (auto u = t->getUnion()) {
+    // A union is Union[A,B]: its generic is the tuple of its members.
+    if (!u->canRealize())
+      return "";
+    for (auto *m : u->getRealizationTypes()) {
+      auto a = nesHintName(cache, m);
+      if (a.empty())
+        return "";
+      args.push_back(a);
+    }
+    return fmt::format("Union[{}]", join(args, ","));
+  }
   for (auto &g : c->generics) {
     if (g.staticKind || !g.type)
       return "";
-    auto a = nesHintName(g.type.get());
+    auto a = nesHintName(cache, g.type.get());
     if (a.empty())
       return "";
     args.push_back(a);
   }
-  return args.empty() ? c->name : fmt::format("{}[{}]", c->name, join(args, ","));
+  return args.empty() ? name : fmt::format("{}[{}]", name, join(args, ","));
 }
 } // namespace
 
@@ -1089,7 +1141,7 @@ void TypecheckVisitor::nesAddUnionHint(const std::string &key, types::Type *lhs,
     if (auto u = r->getUnion())
       members = u->getRealizationTypes();
     for (auto *m : members) {
-      auto n = nesHintName(m);
+      auto n = nesHintName(ctx->cache, m);
       if (n.empty())
         return false;
       names.push_back(n);
@@ -1104,6 +1156,23 @@ void TypecheckVisitor::nesAddUnionHint(const std::string &key, types::Type *lhs,
       hint.push_back(n);
 }
 
+/// NES: the index of the field of a key in a record class (see transformNesRecord), or -1.
+int TypecheckVisitor::nesRecordField(types::ClassType *cls, const std::string &key) {
+  for (auto &[signature, canonical] : ctx->cache->nesRecordClasses)
+    if (cls->name == canonical) {
+      auto keys = split(signature, '\x1f');
+      for (size_t i = 0; i < keys.size(); i++)
+        if (keys[i] == key)
+          return int(i);
+    }
+  return -1;
+}
+
+/// NES: the union hint key of a field of the record class of a key list (see transformNesRecord).
+std::string TypecheckVisitor::nesRecordHintKey(const std::string &signature, const std::string &field) {
+  return fmt::format("record:{}:{}", signature, field);
+}
+
 /// NES: the type expression `Union[T1, ..., Tn]` of a union hint (see Cache::nesUnionHints), or nullptr if a type
 /// name of the hint does not name a type here.
 Expr *TypecheckVisitor::nesUnionTypeExpr(const std::vector<std::string> &names, const SrcInfo &srcInfo) {
@@ -1112,6 +1181,12 @@ Expr *TypecheckVisitor::nesUnionTypeExpr(const std::vector<std::string> &names, 
     auto j = s.find_first_of("[,]", i);
     auto name = s.substr(i, j == std::string::npos ? std::string::npos : j - i);
     i = j == std::string::npos ? s.size() : j;
+    if (startswith(name, "__nes_record_")) {
+      std::string signature;
+      for (size_t h = 13; h + 1 < name.size(); h += 2)
+        signature += static_cast<char>(std::stoi(name.substr(h, 2), nullptr, 16));
+      name = nesRecordClass(signature, srcInfo);
+    }
     Expr *id = N<IdExpr>(name);
     id->setSrcInfo(srcInfo);
     if (i < s.size() && s[i] == '[') {

@@ -465,6 +465,12 @@ void TypecheckVisitor::visit(IndexExpr *expr) {
   if (isStaticTuple) {
     if (tupleExpr)
       resultExpr = tupleExpr;
+  } else if (auto key = cast<StringExpr>(origIndex);
+             key && key->isSimple() && nesRecordField(cls, key->getValue()) >= 0) {
+    // NES: a literal key of a record (see transformNesRecord) is its field. __getitem__ would need a realized record,
+    // and a field such as `set()` gets its type only from a later use (`row["tags"].add(x)`).
+    resultExpr =
+        transform(N<DotExpr>(expr->getExpr(), fmt::format("_f{}", nesRecordField(cls, key->getValue()))));
   } else {
     // Case: normal __getitem__
     resultExpr = transform(

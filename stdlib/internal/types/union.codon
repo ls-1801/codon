@@ -91,6 +91,21 @@ class Union:
     def __call__(self, *args, **kwargs):
         return Union._call(self, args, kwargs)
 
+    # NES: iteration over the active member (`list(x)` of a Union[List[str], Set[str]]). A conversion to a Generator
+    # needs __iter__ on the class; a member call (`x.add(...)`) goes through _member. The members must give items of
+    # one type.
+    def __repr__(self) -> str:
+        for tag, T in static.vars_types(self, with_index=True):
+            if Union._get_tag(self) == tag:
+                return Union._get_data(self, T).__repr__()
+        return ""
+
+    def __iter__(self):
+        for tag, T in static.vars_types(self, with_index=True):
+            if hasattr(T, "__iter__"):
+                if Union._get_tag(self) == tag:
+                    yield from Union._get_data(self, T).__iter__()
+
     def _str(union):
         for tag, T in static.vars_types(union, with_index=True):
             if hasattr(T, '__str__'):

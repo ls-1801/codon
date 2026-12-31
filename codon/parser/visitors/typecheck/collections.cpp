@@ -207,28 +207,51 @@ Expr *TypecheckVisitor::transformNesRecord(DictExpr *expr, bool *delay) {
   // One class per key list: literals with the same keys (e.g. the returns of one function) have the same class, and a
   // record converts to another instance of it (__as__, e.g. str fields to Optional[str] fields).
   auto signature = join(keys, "\x1f");
-  std::string canonical;
-  if (auto c = in(ctx->cache->nesRecordClasses, signature)) {
-    canonical = *c;
-  } else {
-    auto name = fmt::format("_NesRecord{}", ctx->cache->nesRecordClasses.size());
-    auto code = nesRecordSource(name, keys);
-    auto stmtOrErr = parseCode(ctx->cache, expr->getSrcInfo().file, code, expr->getSrcInfo().line);
-    if (!stmtOrErr)
-      throw exc::ParserException(stmtOrErr.takeError());
-    auto cls = N<SuiteStmt>(*stmtOrErr);
-    if (auto err = ast::ScopingVisitor::apply(ctx->cache, cls))
-      throw exc::ParserException(std::move(err));
-    prependStmts->push_back(transform(cls));
-    auto val = ctx->find(name);
-    seqassert(val && val->isType(), "record class {} not found", name);
-    canonical = val->canonicalName;
-    ctx->cache->nesRecordClasses[signature] = canonical;
-  }
+  auto canonical = nesRecordClass(signature, expr->getSrcInfo());
   std::vector<Expr *> args;
   for (auto *i : expr->items)
     args.push_back((*cast<TupleExpr>(i))[1]);
+  // A field with a union hint (a value of another type was assigned to it, see AssignMemberStmt) is the Union of the
+  // hinted types, if the value of this literal is one of them.
+  for (size_t i = 0; i < args.size(); i++)
+    if (auto hint = in(ctx->cache->nesUnionHints, nesRecordHintKey(signature, fmt::format("_f{}", i))))
+      if (auto u = nesUnionTypeExpr(*hint, expr->getSrcInfo())) {
+        auto ut = extractType(u);
+        // The value takes the type of the first member that fits it (`set()` becomes a Set[str]).
+        bool member = false;
+        if (ut && ut->getUnion())
+          for (auto *m : ut->getUnion()->getRealizationTypes()) {
+            types::Type::Unification us;
+            if (m->unify(valueTypes[i], &us) >= 0) {
+              member = true;
+              break;
+            }
+            us.undo();
+          }
+        if (member)
+          args[i] = N<CallExpr>(N<DotExpr>(N<IdExpr>("Union"), "_new"), args[i], u);
+      }
   return transform(N<CallExpr>(N<IdExpr>(canonical), args));
+}
+
+/// NES: the canonical name of the record class of a key list (keys joined by \x1f); the first use defines the class
+/// before the current statement.
+std::string TypecheckVisitor::nesRecordClass(const std::string &signature, const SrcInfo &srcInfo) {
+  if (auto c = in(ctx->cache->nesRecordClasses, signature))
+    return *c;
+  auto name = fmt::format("_NesRecord{}", ctx->cache->nesRecordClasses.size());
+  auto code = nesRecordSource(name, split(signature, '\x1f'));
+  auto stmtOrErr = parseCode(ctx->cache, srcInfo.file, code, srcInfo.line);
+  if (!stmtOrErr)
+    throw exc::ParserException(stmtOrErr.takeError());
+  auto cls = N<SuiteStmt>(*stmtOrErr);
+  if (auto err = ast::ScopingVisitor::apply(ctx->cache, cls))
+    throw exc::ParserException(std::move(err));
+  prependStmts->push_back(transform(cls));
+  auto val = ctx->find(name);
+  seqassert(val && val->isType(), "record class {} not found", name);
+  ctx->cache->nesRecordClasses[signature] = val->canonicalName;
+  return val->canonicalName;
 }
 
 void TypecheckVisitor::visit(DictExpr *expr) {

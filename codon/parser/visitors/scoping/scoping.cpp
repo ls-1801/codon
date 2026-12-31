@@ -929,6 +929,9 @@ struct NesNarrowing {
 /// it gets a new variable x' where the type can change:
 ///   - every branch that does not always leave rebinds x by `x = E` (a statement of the branch itself): from that
 ///     assignment on, the branch and the statements after the if statement use x'.
+///   - only some branches rebind x, and the condition is not a type test: a merge variable x', set by `x' = x` before
+///     the if statement. A rebinding branch uses x' from that assignment on, and the statements after the if
+///     statement use x'.
 ///   - the condition is a type test (isinstance, hasattr, combined with not, and, or) and only some branches rebind x:
 ///     the statements after the if statement are copied to the end of each branch that does not always leave (tail
 ///     duplication), and a branch that rebinds x uses x' from that assignment on. Codon resolves a type test at compile
@@ -1166,6 +1169,7 @@ struct NesRetyping {
       assigned(ifBlock, names);
       assigned(elseBlock, names);
       bool moved = false;
+      std::vector<Stmt *> merges;
       for (auto &x : names) {
         bool usedAfter = false;
         for (size_t j = i + 1; j < suite->size() && !usedAfter; j++)
@@ -1195,8 +1199,26 @@ struct NesRetyping {
           renameFrom(suite, i + 1, x, to);
           continue;
         }
-        if (!isTypeTest(ifs->getCond()) || copies >= maxCopies || !(atIf >= 0 && reachIf) && !(atElse >= 0 && reachElse))
+        if (!(atIf >= 0 && reachIf) && !(atElse >= 0 && reachElse))
           continue;
+        // A branch that binds x only in a nested statement (an elif) would set x and not x'.
+        bool nestedBinding = (reachIf && atIf < 0 && binds(ifBlock, x)) ||
+                             (reachElse && atElse < 0 && elseBlock && binds(elseBlock, x));
+        if ((!isTypeTest(ifs->getCond()) || copies >= maxCopies) && nestedBinding)
+          continue;
+        if (!isTypeTest(ifs->getCond()) || copies >= maxCopies) {
+          // A merge variable: `x' = x` before the if statement (x' starts with the type of x, an Optional stays one),
+          // a rebinding branch uses x' from the rebinding on, and the statements after the if statement use x'. Only
+          // x' can need a Union (see Cache::nesUnionHints); before the if statement, x keeps its type.
+          merges.push_back(cache->N<AssignStmt>(cache->N<IdExpr>(to), cache->N<IdExpr>(x)));
+          merges.back()->setSrcInfo(ifs->getSrcInfo());
+          if (reachIf && atIf >= 0)
+            retarget(ifBlock, atIf, x, to);
+          if (reachElse && atElse >= 0)
+            retarget(elseBlock, atElse, x, to);
+          renameFrom(suite, i + 1, x, to);
+          continue;
+        }
         // Tail duplication: the statements after the if statement move to the end of each branch that can reach it.
         std::vector<Stmt *> rest;
         for (size_t j = i + 1; j < suite->size(); j++)
@@ -1231,6 +1253,10 @@ struct NesRetyping {
         ifs = replaced;
         moved = true;
         break;
+      }
+      if (!merges.empty()) {
+        merges.push_back((*suite)[i]);
+        (*suite)[i] = cache->N<SuiteStmt>(merges);
       }
       // In a branch, a name that a statement after this if statement mentions is left as it is (see usedAfterBlock).
       auto innerAfter = after;
