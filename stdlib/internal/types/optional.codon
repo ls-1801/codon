@@ -104,23 +104,31 @@ class Optional:
             return True
 
     def __eq__(self, other: T) -> bool:
+        if hasattr(T, "__nes_null__"):
+            return unwrap(self) == other
         if self is None:
             return False
         return self.__val__() == other
 
     @overload
     def __eq__(self, other: Optional[T]) -> bool:
+        if hasattr(T, "__nes_null__"):
+            return unwrap(self) == unwrap(other)
         if (self is None) or (other is None):
             return (self is None) and (other is None)
         return self.__val__() == other.__val__()
 
     def __ne__(self, other: T) -> bool:
+        if hasattr(T, "__nes_null__"):
+            return unwrap(self) != other
         if self is None:
             return True
         return self.__val__() != other
 
     @overload
     def __ne__(self, other: Optional[T]) -> bool:
+        if hasattr(T, "__nes_null__"):
+            return unwrap(self) != unwrap(other)
         if (self is None) or (other is None):
             return not ((self is None) and (other is None))
         return self.__val__() != other.__val__()
@@ -143,4 +151,8 @@ optional = Optional
 def unwrap(opt: Optional[T], T: type) -> T:
     if opt.__has__():
         return opt.__val__()
+    # NES: a type that can hold None itself (json.Value: a JSON null) gives that value for an empty Optional, so an
+    # Optional[T] acts as a T (method calls, T parameters, operators): a method of a null raises as in CPython.
+    if hasattr(T, "__nes_null__"):
+        return T.__nes_null__()
     raise ValueError(f"optional unpack failed: expected {T.__class__.__name__}, got None")
