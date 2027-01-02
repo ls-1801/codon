@@ -184,8 +184,31 @@ void TypecheckVisitor::visit(ReturnStmt *stmt) {
         bool numeric = distinct.size() == 2 && std::ranges::all_of(distinct, [](auto *d) {
                          return d->is("int") || d->is("float");
                        });
-        if (!simple || distinct.size() < 2 || numeric) {
+        // NES: in a dynamic function, returns of types that do not fit each other, apart from None, make the return
+        // type Dyn (see Cache::nesDynFunctions).
+        bool dynamic = false;
+        if (nesInDynFunction()) {
+          std::set<std::string> names;
+          for (auto &[s, t] : base.nesReturnTypes) {
+            auto c = t->getClass();
+            while (c && c->is(TYPE_OPTIONAL))
+              c = extractClassGeneric(c)->getClass();
+            if (c && !c->is("NoneType"))
+              names.insert(c->canRealize() ? realize(c)->realizedName() : c->name);
+          }
+          dynamic = names.size() > 1 && !(names.size() == 2 && names.contains("int") && names.contains("float"));
+        }
+        if (dynamic) {
+          unify(base.returnType.get(), extractType(transformType(N<IdExpr>(nesDynClass()))));
+          base.nesReturnDecision = 2;
+        } else if (!simple || distinct.size() < 2 || numeric) {
           base.nesReturnDecision = 1;
+          // None and values of one type: an Optional, which realize() has not set for a dynamic function.
+          if (nesInDynFunction() && std::ranges::any_of(base.nesReturnTypes, [&](const auto &r) {
+                auto c = r.second->getClass();
+                return c->is("NoneType") || (c->is(TYPE_OPTIONAL) && !extractClassGeneric(c)->getClass());
+              }))
+            unify(base.returnType.get(), instantiateType(getStdLibType(TYPE_OPTIONAL)).get());
         } else {
           std::vector<Expr *> members;
           for (auto *d : distinct)
@@ -231,7 +254,7 @@ void TypecheckVisitor::visit(ReturnStmt *stmt) {
     // A returned value whose type does not match the annotated return type T converts through `value.__as__(T)` if its
     // class (or the class in an Optional) has that method; a None in the Optional fails at run time, as when an Optional
     // is returned as its content type.
-    if (!isAsync && !ctx->getBase()->returnType->getUnbound()) {
+    if (!isAsync && !ctx->getBase()->returnType->getUnbound() && !nesIsDyn(ctx->getBase()->returnType.get())) {
       auto returnType = ctx->getBase()->returnType->getClass();
       auto valueType = stmt->getExpr()->getClassType();
       if (returnType && valueType && returnType->canRealize() && valueType->canRealize()) {
@@ -725,10 +748,13 @@ void TypecheckVisitor::visit(FunctionStmt *stmt) {
           pn = pn.substr(1);
         if (a.isValue() && !pn.empty() && pn[0] != '*')
           if (auto hint = in(ctx->cache->nesUnionHints, nesParameterHintKey(stmt->getSrcInfo(), pn)))
-            if (auto u = nesUnionTypeExpr(*hint, stmt->getSrcInfo()))
+            if (auto u = ctx->cache->nesDynFunctions.contains(nesFunctionKey(stmt->getSrcInfo()))
+                             ? transformType(N<IdExpr>(nesDynClass()))
+                             : nesUnionTypeExpr(*hint, stmt->getSrcInfo()))
               a.type = (*stmt)[ai].type = u;
       }
-      if (stmt->getReturn() && in(ctx->cache->nesUnionHints, nesReturnHintKey(stmt->getSrcInfo())))
+      if (stmt->getReturn() && (in(ctx->cache->nesUnionHints, nesReturnHintKey(stmt->getSrcInfo())) ||
+                                ctx->cache->nesDynFunctions.contains(nesFunctionKey(stmt->getSrcInfo()))))
         stmt->ret = nullptr;
     }
 
@@ -788,6 +814,9 @@ void TypecheckVisitor::visit(FunctionStmt *stmt) {
       auto index = cast<IndexExpr>(annotation);
       bool optional = (index && isId(index->getExpr(), "Optional")) || isId(annotation, "None") ||
                       isId(annotation, "NoneType") || isId(annotation, "Optional");
+      // `str | None` and `None | str` are optional already.
+      for (auto b = cast<BinaryExpr>(annotation); b && b->getOp() == "|"; b = cast<BinaryExpr>(b->getLhs()))
+        optional |= cast<NoneExpr>(b->getLhs()) || cast<NoneExpr>(b->getRhs());
       if (!optional)
         stmt->ret = N<IndexExpr>(N<IdExpr>("Optional"), annotation);
     }

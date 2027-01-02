@@ -97,6 +97,23 @@ void TypecheckVisitor::visit(IfExpr *expr) {
                                  ->getStatic()
                                  ->getNonStaticType()
                                  ->shared_from_this());
+  // NES: in a dynamic function, branches of types that do not fit each other give a Dyn (see Cache::nesDynFunctions).
+  if (nesInDynFunction()) {
+    auto a = expr->getIf()->getClassType();
+    auto b = expr->getElse()->getClassType();
+    if (a && b && !a->is("NoneType") && !b->is("NoneType") && !a->is(TYPE_OPTIONAL) && !b->is(TYPE_OPTIONAL)) {
+      types::Type::Unification us;
+      auto score = a->unify(b, &us);
+      us.undo();
+      bool numeric = (a->is("int") && b->is("float")) || (a->is("float") && b->is("int"));
+      if (score < 0 && !numeric) {
+        if (!nesIsDyn(a))
+          expr->ifexpr = transform(nesToDyn(expr->getIf()));
+        if (!nesIsDyn(b))
+          expr->elsexpr = transform(nesToDyn(expr->getElse()));
+      }
+    }
+  }
   wrapExpr(&expr->elsexpr, expr->getIf()->getType(), nullptr, /*allowUnwrap*/ false);
   wrapExpr(&expr->ifexpr, expr->getElse()->getType(), nullptr, /*allowUnwrap*/ false);
 

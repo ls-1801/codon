@@ -591,6 +591,16 @@ void TypecheckVisitor::visit(InstantiateExpr *expr) {
 ///   `start::step` -> `Slice(start, Optional.__new__(), step)`
 void TypecheckVisitor::visit(SliceExpr *expr) {
   Expr *none = N<CallExpr>(N<DotExpr>(N<IdExpr>(TYPE_OPTIONAL), "__new__"));
+  // NES: a Dyn as a bound is an int or None (see Cache::nesDynFunctions).
+  if (nesInDynFunction())
+    for (auto **bound : {&expr->start, &expr->stop, &expr->step})
+      if (*bound) {
+        *bound = transform(*bound);
+        if ((*bound)->getType()->getUnbound())
+          return;
+        if (nesIsDyn((*bound)->getType()))
+          *bound = N<CallExpr>(N<DotExpr>(*bound, "_as_slice_bound"));
+      }
   resultExpr = transform(N<CallExpr>(N<IdExpr>(getStdLibType("Slice")->name),
                                      expr->getStart() ? expr->getStart() : clone(none),
                                      expr->getStop() ? expr->getStop() : clone(none),
@@ -813,6 +823,9 @@ Expr *TypecheckVisitor::transformBinarySimple(const BinaryExpr *expr) {
         auto ve = N<AssignExpr>(N<IdExpr>(vn), expr->getLhs());
         if (lt->realizedName() == rt->realizedName()) {
           return N<IfExpr>(ve, expr->getRhs(), N<IdExpr>(vn));
+        } else if (nesInDynFunction()) {
+          // NES: in a dynamic function, operands of different types give a Dyn (see Cache::nesDynFunctions).
+          return N<IfExpr>(ve, nesToDyn(expr->getRhs()), nesToDyn(N<IdExpr>(vn), expr->getLhs()));
         } else if (lt->is(TYPE_OPTIONAL) && !rt->is(TYPE_OPTIONAL)) {
           // NES: `x and y` with x: Optional[T] gives x (None or a false T) or y. A Union with an Optional member does
           // not work (its methods are not found and values are read wrongly), so the result is Optional[T] if y is a
@@ -844,6 +857,15 @@ Expr *TypecheckVisitor::transformBinarySimple(const BinaryExpr *expr) {
                                  N<CallExpr>(N<DotExpr>(expr->getRhs(), "__bool__"))));
     } else {
       auto lt = realize(expr->getLhs()->getType());
+      // NES: `x or None` with x: T is an Optional[T]. The None has an open type, which must not wait for its default.
+      if (auto none = expr->getRhs()->getClassType();
+          lt && none && none->is(TYPE_OPTIONAL) && !lt->is(TYPE_OPTIONAL) && !lt->is("NoneType") && !lt->getUnion() &&
+          (!extractClassGeneric(none)->getClass() || extractClassGeneric(none)->is("NoneType"))) {
+        auto vn = getTemporaryVar("cond");
+        auto O = N<InstantiateExpr>(N<IdExpr>(TYPE_OPTIONAL), std::vector<Expr *>{N<IdExpr>(lt->realizedName())});
+        return transform(N<IfExpr>(N<AssignExpr>(N<IdExpr>(vn), expr->getLhs()), N<CallExpr>(O, N<IdExpr>(vn)),
+                                   N<CallExpr>(clone(O))));
+      }
       auto rt = realize(expr->getRhs()->getType());
       if (!lt || !rt) {
         return const_cast<BinaryExpr *>(expr); // delay
@@ -852,6 +874,8 @@ Expr *TypecheckVisitor::transformBinarySimple(const BinaryExpr *expr) {
         auto ve = N<AssignExpr>(N<IdExpr>(vn), expr->getLhs());
         if (lt->realizedName() == rt->realizedName()) {
           return N<IfExpr>(ve, N<IdExpr>(vn), expr->getRhs());
+        } else if (nesInDynFunction()) {
+          return N<IfExpr>(ve, nesToDyn(N<IdExpr>(vn), expr->getLhs()), nesToDyn(expr->getRhs()));
         } else if (lt->is(TYPE_OPTIONAL) && !rt->is(TYPE_OPTIONAL)) {
           // NES: `x or y` with x: Optional[T] gives x only if x is true, so not None: the result is a T if y is a T, and
           // Union[T, Y] otherwise. A Union with an Optional member does not work.
@@ -1071,10 +1095,26 @@ Expr *TypecheckVisitor::transformBinaryMagic(const BinaryExpr *expr) {
         N<CallExpr>(N<DotExpr>(N<IdExpr>(r), fmt::format("__{}__", rightMagic)),
                     N<IdExpr>(l))));
   }
+  // NES: `x op d` with a Dyn d is an operation of two Dyn values (see Cache::nesDynFunctions); `"%s" % d` formats a str.
+  if (nesIsDyn(rt) && !nesIsDyn(lt) && !(lt->is("str") && expr->getOp() == "%"))
+    return transform(N<BinaryExpr>(N<CallExpr>(N<DotExpr>(N<IdExpr>(nesDynClass()), "_from"), expr->getLhs()),
+                                   expr->getOp(), expr->getRhs(), expr->isInPlace()));
   if (lt->getUnion()) {
     // Special case: `union op obj` -> `union.__magic__(rhs)`
     return transform(N<CallExpr>(
         N<DotExpr>(expr->getLhs(), fmt::format("__{}__", magic)), expr->getRhs()));
+  }
+
+  // NES: `x op u` with a union u of numbers: each member has its own overload of x's method. The overload that takes one
+  // member would raise when another one is active.
+  if (rt->getUnion() && (lt->is("int") || lt->is("float")) && rt->canRealize()) {
+    bool numbers = realize(rt) != nullptr;
+    if (numbers)
+      for (auto *m : realize(rt)->getUnion()->getRealizationTypes())
+        numbers &= m->is("int") || m->is("float");
+    if (numbers && !rightMagic.empty())
+      return transform(N<CallExpr>(N<DotExpr>(N<IdExpr>("Union"), "_number_right"), expr->getLhs(), expr->getRhs(),
+                                   N<StringExpr>(fmt::format("__{}__", magic))));
   }
 
   // Normal operations: check if `lhs.__magic__(lhs, rhs)` exists

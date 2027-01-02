@@ -91,6 +91,20 @@ class Union:
         else:
             return t
 
+    # NES: `x op union` for a number x and a union of numbers: the method of x for the active member.
+    def _number_right_helper(x, union, magic: Literal[str]) -> Union:
+        for tag, T in static.vars_types(union, with_index=True):
+            if Union._get_tag(union) == tag:
+                return getattr(x, magic)(Union._get_data(union, T))
+        raise TypeError("invalid union operand")
+
+    def _number_right(x, union, magic: Literal[str]):
+        t = Union._number_right_helper(x, union, magic)
+        if static.len(t) == 1:
+            return Union._tag(t, 0)
+        else:
+            return t
+
     def _call_helper(union, args, kwargs) -> Union:
         for tag, T in static.vars_types(union, with_index=True):
             if static.function.can_call(T, *args, **kwargs):

@@ -792,6 +792,12 @@ bool TypecheckVisitor::autoDeduceMembers(ClassStmt *stmt, std::vector<Param> &ar
     if (auto aa = stmt->getAttribute<ir::StringListAttribute>(Attr::ClassMagic))
       std::erase(aa->values, "init");
     for (auto m : members) {
+      // NES: a field that an assignment gives a value of another type is a Union (see Cache::nesUnionHints).
+      if (auto hint = in(ctx->cache->nesUnionHints, nesFieldHintKey(stmt->getSrcInfo(), m)))
+        if (auto u = nesUnionTypeExpr(*hint, stmt->getSrcInfo())) {
+          args.emplace_back(m, u);
+          continue;
+        }
       if (auto t = in(annotated, m)) {
         args.emplace_back(m, clone(*t));
         continue;

@@ -452,6 +452,9 @@ def _printf_text(sp: _PrintfSpec, s: str) -> str:
 
 def _printf_one(sp: _PrintfSpec, v) -> str:
     conv = sp.conv
+    # NES: a Dyn value (json.Value) is formatted as the value it holds.
+    if hasattr(v, "_printf"):
+        return v._printf(sp, _printf_one)
     if conv == "s":
         return _printf_text(sp, str(v))
     if conv == "r":

@@ -379,7 +379,18 @@ public:
   types::ClassType *nesSuperBase(types::ClassType *, const std::string &);
   void nesAddUnionHint(const std::string &, types::Type *, types::Type *);
   Expr *nesUnionTypeExpr(const std::vector<std::string> &, const SrcInfo &);
+  static std::string nesFunctionKey(const SrcInfo &);
+  bool nesInDynFunction() const;
+  const std::string &nesDynClass();
+  bool nesIsDyn(types::Type *);
+  Expr *nesToDyn(Expr *, Expr *source = nullptr);
+  bool nesIsContainer(types::Type *);
+  bool nesHoldsContainer(types::ClassType *);
+  bool nesIsFresh(Expr *);
+  Expr *nesDynLiteral(const std::vector<Expr *> &, bool);
+  void nesCheckShared(Expr *);
   static std::string nesParameterHintKey(const SrcInfo &, const std::string &);
+  static std::string nesFieldHintKey(const SrcInfo &, const std::string &);
   static std::string nesReturnHintKey(const SrcInfo &);
   static std::string nesRecordHintKey(const std::string &, const std::string &);
   int nesRecordField(types::ClassType *, const std::string &);

@@ -497,6 +497,16 @@ Stmt *TypecheckVisitor::transformAssignment(AssignStmt *stmt, bool mustExist) {
       typeExpr = transformType(
           N<IndexExpr>(N<IdExpr>(TYPE_OPTIONAL), N<IdExpr>(realize(c)->realizedName())));
   }
+  // NES: in a dynamic function, a local variable holds a new List, Dict or Set as a Dyn if containers of a dynamic
+  // function are shared (see nesCheckShared), so that a Dyn can refer to it. Not if an earlier pass, in which the element
+  // type was still open, gave the variable a type.
+  if (!typeExpr && stmt->getRhs() && nesInDynFunction() && inPythonFile() &&
+      !(stmt->getLhs()->getType() && stmt->getLhs()->getType()->getClass()) &&
+      ctx->cache->nesUnionHints.contains("dynassign"))
+    if (auto c = stmt->getRhs()->getType()->getClass();
+        c && c->canRealize() && nesIsContainer(c) && !c->is(TYPE_TUPLE) && !c->is(TYPE_OPTIONAL) && !c->getUnion() &&
+        !nesHoldsContainer(c) && nesIsFresh(stmt->getRhs()))
+      stmt->rhs = transform(nesToDyn(stmt->getRhs()));
   // NES: the first binding of a local variable of a Python function with a union hint (see Cache::nesUnionHints)
   // makes the variable a Union of the hint's types, as `x: Union[int, float] = 0` does.
   std::string nesUnionKey;
@@ -764,6 +774,9 @@ void TypecheckVisitor::visit(AssignMemberStmt *stmt) {
     for (auto &[signature, canonical] : ctx->cache->nesRecordClasses)
       if (lhsClass->name == canonical)
         nesRecordKey = nesRecordHintKey(signature, stmt->getMember());
+    // A field of a Python class has such a hint too.
+    if (auto c = getClass(lhsClass); nesRecordKey.empty() && c && c->ast && endswith(c->ast->getSrcInfo().file, ".py"))
+      nesRecordKey = nesFieldHintKey(c->ast->getSrcInfo(), stmt->getMember());
     if (!nesRecordKey.empty())
       if (auto lu = realize(ftyp.get()); lu && lu->getUnion())
         if (auto rv = realize(stmt->getRhs()->getType()); rv && !rv->getUnion() && !rv->getFunc()) {
@@ -1175,6 +1188,11 @@ std::string TypecheckVisitor::nesParameterHintKey(const SrcInfo &function, const
   return fmt::format("param:{}:{}:{}:{}", function.file, function.line, function.col, parameter);
 }
 
+/// NES: the union hint key of a field that the __init__ of a Python class sets (see Cache::nesUnionHints).
+std::string TypecheckVisitor::nesFieldHintKey(const SrcInfo &cls, const std::string &field) {
+  return fmt::format("field:{}:{}:{}:{}", cls.file, cls.line, cls.col, field);
+}
+
 /// NES: the hint key of the return annotation of a Python function (see Cache::nesUnionHints).
 std::string TypecheckVisitor::nesReturnHintKey(const SrcInfo &function) {
   return fmt::format("return:{}:{}:{}", function.file, function.line, function.col);
@@ -1197,9 +1215,108 @@ std::string TypecheckVisitor::nesRecordHintKey(const std::string &signature, con
   return fmt::format("record:{}:{}", signature, field);
 }
 
+/// NES: the key of a function in Cache::nesDynFunctions.
+std::string TypecheckVisitor::nesFunctionKey(const SrcInfo &function) {
+  return fmt::format("{}:{}:{}", function.file, function.line, function.col);
+}
+
+/// NES: whether the code being type checked is in a dynamic function (see Cache::nesDynFunctions).
+bool TypecheckVisitor::nesInDynFunction() const {
+  return !ctx->cache->nesDynFunctions.empty() && ctx->getBase()->func &&
+         ctx->cache->nesDynFunctions.contains(nesFunctionKey(ctx->getBase()->func->getSrcInfo()));
+}
+
+/// NES: the canonical name of the class Dyn of the module json, which the caller imports before the program when it
+/// sets Cache::nesDynFunctions.
+const std::string &TypecheckVisitor::nesDynClass() {
+  static const std::string none;
+  for (auto &[name, _] : ctx->cache->classes)
+    if (endswith(name, "json.Value.0"))
+      return name;
+  return none;
+}
+
+bool TypecheckVisitor::nesIsDyn(types::Type *type) {
+  auto c = type ? type->getClass() : nullptr;
+  return c && !ctx->cache->nesDynFunctions.empty() && endswith(c->name, "json.Value.0");
+}
+
+/// NES: a value as a Dyn. source is the expression that gave the value, if expr is a temporary variable.
+Expr *TypecheckVisitor::nesToDyn(Expr *expr, Expr *source) {
+  nesCheckShared(source ? source : expr);
+  return N<CallExpr>(N<DotExpr>(N<IdExpr>(nesDynClass()), "_from"), expr);
+}
+
+/// NES: whether a type is a List, Dict, Set or record of a dict literal, or has such a type as a generic.
+bool TypecheckVisitor::nesIsContainer(types::Type *type) {
+  auto c = type ? type->getClass() : nullptr;
+  if (!c)
+    return false;
+  if (c->is(getStdLibType("List")->name) || c->is(getStdLibType("Dict")->name) || c->is(getStdLibType("Set")->name) ||
+      std::ranges::any_of(ctx->cache->nesRecordClasses, [&](const auto &r) { return c->is(r.second); }))
+    return true;
+  return nesHoldsContainer(c);
+}
+
+bool TypecheckVisitor::nesHoldsContainer(types::ClassType *cls) {
+  if (auto u = cls->getUnion(); u && u->canRealize() && realize(u))
+    return std::ranges::any_of(realize(u)->getUnion()->getRealizationTypes(),
+                               [&](auto *t) { return nesIsContainer(t); });
+  return std::ranges::any_of(cls->generics, [&](const auto &g) { return nesIsContainer(g.getType()); });
+}
+
+/// NES: whether an expression gives a new List, Dict or Set that nothing else refers to. False if that is not certain.
+bool TypecheckVisitor::nesIsFresh(Expr *expr) {
+  auto original = expr->getOrigExpr() ? expr->getOrigExpr() : expr;
+  if (cast<ListExpr>(original) || cast<DictExpr>(original) || cast<SetExpr>(original) || cast<GeneratorExpr>(original))
+    return true;
+  Expr *e = expr;
+  while (auto st = cast<StmtExpr>(e))
+    e = st->getExpr();
+  static const std::set<std::string> copies{"sorted", "list", "dict", "set", "copy", "__add__", "__mul__", "__rmul__"};
+  auto call = cast<CallExpr>(e);
+  if (!call) {
+    // `list(x)` is `(v := List.__new__(); v.__init__(x); v)`.
+    auto ctor = cast<CallExpr>(original);
+    auto name = ctor ? cast<IdExpr>(ctor->getExpr()) : nullptr;
+    return e != expr && name && copies.contains(getUnmangledName(name->getValue()));
+  }
+  auto f = call->getExpr()->getType() ? call->getExpr()->getType()->getFunc() : nullptr;
+  if (!f)
+    return false;
+  if (endswith(f->ast->getSrcInfo().file, ".py")) {
+    // A dynamic function returns a Dyn: nothing to copy.
+    ctx->cache->nesSharedCallee = nesFunctionKey(f->ast->getSrcInfo());
+    return false;
+  }
+  // A library function can only return a container that it got.
+  auto name = getUnmangledName(f->getFuncName());
+  auto index = cast<IndexExpr>(original);
+  if (copies.contains(name) || (name == "__getitem__" && index && cast<SliceExpr>(index->getIndex())))
+    return true;
+  return std::ranges::none_of(*call, [&](const auto &a) { return nesIsContainer(a.getExpr()->getType()); });
+}
+
+/// NES: a Dyn copies a List, Dict or Set that it takes. For one that the program can also reach in another way, that
+/// would give other results than CPython after a change: a compile error. The caller then compiles again with the
+/// containers of local variables as Dyn (the hint "dynassign") and with the function that returned the container as a
+/// dynamic function.
+void TypecheckVisitor::nesCheckShared(Expr *expr) {
+  if (!expr->getType() || !inPythonFile() || !nesIsContainer(expr->getType()))
+    return;
+  auto c = expr->getType()->getClass();
+  ctx->cache->nesSharedCallee.clear();
+  if (!c->is(TYPE_TUPLE) && !c->getUnion() && !nesHoldsContainer(c) && nesIsFresh(expr))
+    return;
+  ctx->cache->nesUnionHints["dynassign"] = {"1"};
+  E(Error::CUSTOM, expr, "a '{}' that is shared cannot be stored in a dynamic value", c->prettyString());
+}
+
 /// NES: the type expression `Union[T1, ..., Tn]` of a union hint (see Cache::nesUnionHints), or nullptr if a type
-/// name of the hint does not name a type here.
+/// name of the hint does not name a type here. In a dynamic function, it is Dyn.
 Expr *TypecheckVisitor::nesUnionTypeExpr(const std::vector<std::string> &names, const SrcInfo &srcInfo) {
+  if (nesInDynFunction())
+    return transformType(N<IdExpr>(nesDynClass()));
   // Parses a name of nesHintName: Name or Name[Arg,...].
   std::function<Expr *(const std::string &, size_t &)> parse = [&](const std::string &s, size_t &i) -> Expr * {
     auto j = s.find_first_of("[,]", i);

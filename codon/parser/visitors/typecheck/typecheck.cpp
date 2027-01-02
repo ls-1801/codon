@@ -711,6 +711,35 @@ TypecheckVisitor::canWrapExpr(Type *exprType, Type *expectedType, FuncType *call
     };
   }
 
+  // NES: with dynamic functions (see Cache::nesDynFunctions), any value is a Dyn where one is expected, and a Dyn is an
+  // argument of a str, int, float or bool parameter: a TypeError at run time if it holds another kind.
+  else if (nesIsDyn(expectedType) && exprClass && !nesIsDyn(exprType) && !exprType->getFunc() &&
+           !(exprClass->is(TYPE_OPTIONAL) && nesIsDyn(extractClassGeneric(exprClass)))) {
+    type = expectedType->shared_from_this();
+    fn = [this](Expr *expr) -> Expr * { return nesToDyn(expr); };
+  } else if ((nesIsDyn(exprType) || (exprClass && exprClass->is(TYPE_OPTIONAL) && nesIsDyn(extractClassGeneric(exprClass)))) &&
+             callee && expectedClass &&
+             // The operators of int and str must not take a Dyn: 1 + d is an operation of two Dyn values.
+             (!startswith(getUnmangledName(callee->getFuncName()), "__") ||
+              (!nesIsDyn(callee->funcParent.get()) &&
+               in(std::set<std::string>{"__getitem__", "__setitem__", "__init__", "__new__", "__contains__"},
+                  getUnmangledName(callee->getFuncName())))) &&
+             (expectedClass->is("str") || expectedClass->is("int") || expectedClass->is("float") ||
+              expectedClass->is("bool"))) {
+    type = expectedType->shared_from_this();
+    fn = [this, type](Expr *expr) -> Expr * {
+      // _from: a None in an Optional[Dyn] is a Dyn too, which gives the TypeError.
+      if (!nesIsDyn(expr->getType()))
+        expr = N<CallExpr>(N<DotExpr>(N<IdExpr>(nesDynClass()), "_from"), expr);
+      return N<CallExpr>(N<DotExpr>(expr, "_as_argument"), N<IdExpr>(type->getClass()->name));
+    };
+  } else if (nesIsDyn(exprType) && callee && expectedClass && expectedClass->is("Generator") &&
+             extractClassGeneric(expectedClass)->is("str")) {
+    // `"".join(d)`: each element must be a str.
+    type = expectedType->shared_from_this();
+    fn = [this](Expr *expr) -> Expr * { return N<CallExpr>(N<DotExpr>(expr, "_str_items")); };
+  }
+
   else if (expectedClass && !expectedClass->is("Any") && exprClass &&
            exprClass->is("Any")) {
     type = expectedClass->shared_from_this();

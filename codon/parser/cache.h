@@ -227,6 +227,15 @@ struct Cache {
   std::map<std::string, std::vector<std::string>> nesUnionHints;
   /// NES: the union hint key of each local variable (canonical name) of the current type check.
   std::unordered_map<std::string, std::string> nesUnionKeys;
+  /// NES: dynamic functions ("file:line:col" of the def). In a dynamic function, list and dict literals, variables and
+  /// returns with values of different types have the type Dyn (the class of nesDynClass), which holds any value and
+  /// checks its kind at run time. The caller adds a function after its type check failed, from nesFailedFunctions, and
+  /// type checks the code again (NES: CodonCompiler::compile). Empty: no implicit conversion from or to Dyn.
+  std::set<std::string> nesDynFunctions;
+  /// NES: the Python functions whose realization the last type error ended, innermost first (keys of nesDynFunctions).
+  std::vector<std::string> nesFailedFunctions;
+  /// NES: the Python function that returned the container of the last TypecheckVisitor::nesCheckShared error, or empty.
+  std::string nesSharedCallee;
   /// NES: depth of top-level inferTypes calls; generating a class (a tuple) types a nested top level.
   int nesToplevelDepth = 0;
 

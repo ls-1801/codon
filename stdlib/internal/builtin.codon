@@ -347,6 +347,8 @@ def sum(x, start=0):
         S = type(start + itr.__promise__()[0])
         if isinstance(start, S):
             s = start
+        elif hasattr(S, "_from"):
+            s = S._from(start)  # NES: a Dyn value (json.Value)
         else:
             s = S(start)
 

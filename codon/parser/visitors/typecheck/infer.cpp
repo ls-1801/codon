@@ -310,6 +310,13 @@ types::Type *TypecheckVisitor::realize(types::Type *typ) {
     if (bt.front().getErrorCode() == Error::MAX_REALIZATION)
       throw;
     if (auto f = typ->getFunc()) {
+      // NES: the Python functions of the trace, for the retry with dynamic functions (see Cache::nesDynFunctions).
+      if (bt.getMessages().size() == 1)
+        ctx->cache->nesFailedFunctions.clear();
+      if (!ctx->cache->nesSharedCallee.empty())
+        ctx->cache->nesFailedFunctions.push_back(std::exchange(ctx->cache->nesSharedCallee, ""));
+      if (endswith(f->ast->getSrcInfo().file, ".py"))
+        ctx->cache->nesFailedFunctions.push_back(nesFunctionKey(f->ast->getSrcInfo()));
       if (f->ast->hasAttribute(Attr::HiddenFromUser)) {
         bt.back().setSrcInfo(getSrcInfo());
       } else {
@@ -549,7 +556,7 @@ types::Type *TypecheckVisitor::realizeFunc(types::FuncType *type, bool force) {
   // A function without return annotation that returns None and other values returns an Optional, as in Python;
   // otherwise its type would be that of its first return, and a later None would fail at run time. Only in user code.
   if (hasAst && !ast->getReturn() && !ast->hasAttribute(Attr::IsGenerator) &&
-      type->getRetType()->getUnbound() && inUserCode()) {
+      type->getRetType()->getUnbound() && inUserCode() && !nesInDynFunction()) {
     auto [returnsNone, returnsValue] = returnKinds(ast->getSuite());
     if (returnsNone && returnsValue)
       unify(type->getRetType(), instantiateType(getStdLibType(TYPE_OPTIONAL)).get());

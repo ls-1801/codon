@@ -178,6 +178,18 @@ void TypecheckVisitor::visit(CallExpr *expr) {
   if (!withClassGenerics(
           calleeFn.get(), [&]() { return transformCallArgs(expr); }, true, true))
     return;
+  // NES: a container that a Dyn stores (see nesCheckShared).
+  if (calleeFn->funcParent && nesIsDyn(calleeFn->funcParent.get()) && inPythonFile()) {
+    auto name = getUnmangledName(calleeFn->getFuncName());
+    if (name == "append" || name == "insert" || name == "__setitem__" || name == "setdefault")
+      for (auto &a : *expr)
+        nesCheckShared(a.getExpr());
+    // These take the elements, not the container.
+    if (name == "extend" || name == "update" || name == "__add__" || name == "__radd__")
+      for (auto &a : *expr)
+        if (auto c = a.getExpr()->getType()->getClass(); c && !nesIsDyn(c) && nesHoldsContainer(c))
+          nesCheckShared(a.getExpr());
+  }
   // Early dispatch modifier
   if (isDispatch(calleeFn.get())) {
     if (startswith(calleeFn->getFuncName(), "Tuple.__new__")) {

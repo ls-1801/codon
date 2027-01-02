@@ -58,6 +58,10 @@ void TypecheckVisitor::visit(TupleExpr *expr) {
 /// Transform a list `[a1, ..., aN]` to the corresponding statement expression.
 /// See @c transformComprehension
 void TypecheckVisitor::visit(ListExpr *expr) {
+  if (nesInDynFunction() && endswith(expr->getSrcInfo().file, ".py")) {
+    resultExpr = transform(nesDynLiteral(expr->items, false));
+    return;
+  }
   expr->setType(instantiateUnbound());
   auto name = getStdLibType("List")->name;
   if ((resultExpr = transformComprehension(name, "append", expr->items))) {
@@ -254,7 +258,34 @@ std::string TypecheckVisitor::nesRecordClass(const std::string &signature, const
   return val->canonicalName;
 }
 
+/// NES: in a dynamic function (see Cache::nesDynFunctions), a list or dict literal is a Dyn that holds a list or a dict:
+/// `(c := Dyn(kind); c.append(a); c.extend(b); c)`.
+Expr *TypecheckVisitor::nesDynLiteral(const std::vector<Expr *> &items, bool isDict) {
+  auto var = getTemporaryVar("dyn");
+  std::vector<Stmt *> stmts;
+  stmts.push_back(N<AssignStmt>(N<IdExpr>(var), N<CallExpr>(N<DotExpr>(N<IdExpr>(nesDynClass()),
+                                                                       isDict ? "_new_dict" : "_new_list"))));
+  for (auto *item : items) {
+    Expr *call = nullptr;
+    if (auto star = cast<StarExpr>(item))
+      call = N<CallExpr>(N<DotExpr>(N<IdExpr>(var), isDict ? "update" : "extend"), star->getExpr());
+    else if (auto kwStar = cast<KeywordStarExpr>(item))
+      call = N<CallExpr>(N<DotExpr>(N<IdExpr>(var), "update"), kwStar->getExpr());
+    else if (isDict)
+      call = N<CallExpr>(N<DotExpr>(N<IdExpr>(var), "__setitem__"), (*cast<TupleExpr>(item))[0],
+                         (*cast<TupleExpr>(item))[1]);
+    else
+      call = N<CallExpr>(N<DotExpr>(N<IdExpr>(var), "append"), item);
+    stmts.push_back(N<ExprStmt>(call));
+  }
+  return N<StmtExpr>(stmts, N<IdExpr>(var));
+}
+
 void TypecheckVisitor::visit(DictExpr *expr) {
+  if (nesInDynFunction() && endswith(expr->getSrcInfo().file, ".py")) {
+    resultExpr = transform(nesDynLiteral(expr->items, true));
+    return;
+  }
   bool delay = false;
   if ((resultExpr = transformNesRecord(expr, &delay)))
     return;
