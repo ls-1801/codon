@@ -726,6 +726,15 @@ Expr *TypecheckVisitor::transformIsInstance(CallExpr *expr) {
     return transform(N<CallExpr>(N<DotExpr>(expr->begin()->getExpr(), "__isinstance__"),
                                  (*expr)[1].getExpr()));
   }
+  // NES: an Optional of such a class (a variable that holds None or a JSON value) answers through its value, and an
+  // empty Optional is only a NoneType (see Optional._nes_isinstance). Without this, the test was statically False.
+  if (inUserCode() && typ->is(TYPE_OPTIONAL)) {
+    auto inner = extractClassGeneric(typ)->getClass();
+    if (inner && !inner->is(TYPE_OPTIONAL) && !findMethod(inner, "__isinstance__").empty()) {
+      return transform(N<CallExpr>(N<DotExpr>(N<IdExpr>("Optional"), "_nes_isinstance"),
+                                   expr->begin()->getExpr(), (*expr)[1].getExpr()));
+    }
+  }
 
   return transform(N<BoolExpr>(false));
 }

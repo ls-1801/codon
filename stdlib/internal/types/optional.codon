@@ -58,6 +58,19 @@ class Optional:
         else:
             return Optional._ref_bool(self, T)
 
+    def _nes_is_none(self) -> bool:
+        """NES: `x is None` for an Optional of a type with __is_none__ (json.Value): empty, or a value that is None."""
+        return not self.__has__() or self.__val__().__is_none__()
+
+    def _nes_isinstance(self, U: type) -> bool:
+        """NES: isinstance(x, U) for an Optional of a type with __isinstance__ (json.Value): an empty Optional is only a
+        NoneType; a value is a U if its type is U or if its __isinstance__ says so."""
+        if not self.__has__():
+            return U is NoneType
+        if T is U:
+            return True
+        return self.__val__().__isinstance__(U)
+
     @pure
     @derives
     @llvm

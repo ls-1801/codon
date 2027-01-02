@@ -911,6 +911,19 @@ Expr *TypecheckVisitor::transformBinaryIs(const BinaryExpr *expr) {
         expr->getType()->getUnbound()->staticKind = LiteralKind::Runtime;
       return transform(N<CallExpr>(N<DotExpr>(N<IdExpr>("Union"), "_is_none"), expr->getLhs()));
     }
+    // NES: a class with __is_none__ (json.Value) answers `x is None` at run time: a JSON null is None, as in CPython.
+    // In an Optional of such a class, an empty Optional is None too (see Optional._nes_is_none).
+    {
+      auto lhsClass = extractClassType(expr->getLhs());
+      auto inner = lhsClass->is(TYPE_OPTIONAL) ? extractClassGeneric(lhsClass)->getClass() : lhsClass;
+      if (inner && !inner->is(TYPE_OPTIONAL) && !findMethod(inner, "__is_none__").empty()) {
+        if (expr->getType()->getUnbound() && expr->getType()->getStaticKind())
+          expr->getType()->getUnbound()->staticKind = LiteralKind::Runtime;
+        if (lhsClass->is(TYPE_OPTIONAL))
+          return transform(N<CallExpr>(N<DotExpr>(N<IdExpr>("Optional"), "_nes_is_none"), expr->getLhs()));
+        return transform(N<CallExpr>(N<DotExpr>(expr->getLhs(), "__is_none__")));
+      }
+    }
     if (!extractClassType(expr->getLhs())->is(TYPE_OPTIONAL)) {
       // lhs is not optional: `return False`
       return transform(N<BoolExpr>(false));
